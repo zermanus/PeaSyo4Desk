@@ -363,6 +363,18 @@ const nodeControllerState: NodeControllerStateSnapshot = {
   rightX: 0,
   rightY: 0,
 };
+const autopilotControllerState: NodeControllerStateSnapshot = {
+  buttons: 0,
+  l2State: 0,
+  r2State: 0,
+  leftX: 0,
+  leftY: 0,
+  rightX: 0,
+  rightY: 0,
+};
+let autopilotControllerActive = false;
+let autopilotHumanOverrideHandler: (() => void) | null = null;
+let currentStreamHost = "";
 const lastSubmittedControllerState: ControllerStateSnapshot = {
   buttons: 0,
   l2State: 0,
@@ -1593,29 +1605,31 @@ const mergeAxisInput = (primary: number, secondary: number) => {
   return Math.abs(primary) >= Math.abs(secondary) ? primary : secondary;
 };
 
-const buildEffectiveControllerState = (): ControllerStateSnapshot => {
-  if (controllerKernel !== "node") {
-    return {
-      ...frontendControllerState,
-      touches: [
-        { ...frontendControllerState.touches[0] },
-        { ...frontendControllerState.touches[1] },
-      ],
-    };
-  }
+const hasHumanOverrideActivity = (state: NodeControllerStateSnapshot) => {
+  return (
+    state.buttons !== 0 ||
+    state.l2State > 30 ||
+    state.r2State > 30 ||
+    Math.abs(state.leftX) > 6500 ||
+    Math.abs(state.leftY) > 6500 ||
+    Math.abs(state.rightX) > 6500 ||
+    Math.abs(state.rightY) > 6500
+  );
+};
 
+const buildAutopilotEffectiveState = (): ControllerStateSnapshot => {
   const merged: ControllerStateSnapshot = {
-    buttons: (frontendControllerState.buttons | nodeControllerState.buttons) >>> 0,
-    l2State: Math.max(frontendControllerState.l2State, nodeControllerState.l2State),
-    r2State: Math.max(frontendControllerState.r2State, nodeControllerState.r2State),
-    leftX: mergeAxisInput(frontendControllerState.leftX, nodeControllerState.leftX),
-    leftY: mergeAxisInput(frontendControllerState.leftY, nodeControllerState.leftY),
-    rightX: mergeAxisInput(frontendControllerState.rightX, nodeControllerState.rightX),
-    rightY: mergeAxisInput(frontendControllerState.rightY, nodeControllerState.rightY),
-    touchIdNext: frontendControllerState.touchIdNext,
+    buttons: autopilotControllerState.buttons >>> 0,
+    l2State: autopilotControllerState.l2State,
+    r2State: autopilotControllerState.r2State,
+    leftX: autopilotControllerState.leftX,
+    leftY: autopilotControllerState.leftY,
+    rightX: autopilotControllerState.rightX,
+    rightY: autopilotControllerState.rightY,
+    touchIdNext: 0,
     touches: [
-      { ...frontendControllerState.touches[0] },
-      { ...frontendControllerState.touches[1] },
+      { id: -1, x: 0, y: 0 },
+      { id: -1, x: 0, y: 0 },
     ],
   };
 
@@ -1627,6 +1641,82 @@ const buildEffectiveControllerState = (): ControllerStateSnapshot => {
   }
 
   return merged;
+};
+
+const buildEffectiveControllerState = (): ControllerStateSnapshot => {
+  let humanState: ControllerStateSnapshot;
+  if (controllerKernel !== "node") {
+    humanState = {
+      ...frontendControllerState,
+      touches: [
+        { ...frontendControllerState.touches[0] },
+        { ...frontendControllerState.touches[1] },
+      ],
+    };
+  } else {
+    humanState = {
+      buttons: (frontendControllerState.buttons | nodeControllerState.buttons) >>> 0,
+      l2State: Math.max(frontendControllerState.l2State, nodeControllerState.l2State),
+      r2State: Math.max(frontendControllerState.r2State, nodeControllerState.r2State),
+      leftX: mergeAxisInput(frontendControllerState.leftX, nodeControllerState.leftX),
+      leftY: mergeAxisInput(frontendControllerState.leftY, nodeControllerState.leftY),
+      rightX: mergeAxisInput(frontendControllerState.rightX, nodeControllerState.rightX),
+      rightY: mergeAxisInput(frontendControllerState.rightY, nodeControllerState.rightY),
+      touchIdNext: frontendControllerState.touchIdNext,
+      touches: [
+        { ...frontendControllerState.touches[0] },
+        { ...frontendControllerState.touches[1] },
+      ],
+    };
+
+    if (humanState.l2State > 0) {
+      humanState.buttons |= ANALOG_BUTTONS.L2;
+    }
+    if (humanState.r2State > 0) {
+      humanState.buttons |= ANALOG_BUTTONS.R2;
+    }
+  }
+
+  if (autopilotControllerActive) {
+    if (hasHumanOverrideActivity(humanState)) {
+      autopilotControllerActive = false;
+      resetNodeControllerState(autopilotControllerState);
+      log("gt7-autopilot overridden by human input");
+      const handler = autopilotHumanOverrideHandler;
+      if (handler) {
+        try {
+          handler();
+        } catch {
+          // ignore handler errors
+        }
+      }
+      return humanState;
+    }
+    return buildAutopilotEffectiveState();
+  }
+
+  return humanState;
+};
+
+const setAutopilotControllerState = (state: ControllerStatePayload | null) => {
+  if (!state) {
+    autopilotControllerActive = false;
+    resetNodeControllerState(autopilotControllerState);
+    applyEffectiveControllerState("gt7-autopilot:release");
+    return;
+  }
+
+  setNormalizedNodeControllerState(autopilotControllerState, state);
+  autopilotControllerActive = true;
+  applyEffectiveControllerState("gt7-autopilot:drive");
+};
+
+const setAutopilotHumanOverrideHandler = (handler: (() => void) | null) => {
+  autopilotHumanOverrideHandler = handler;
+};
+
+const getCurrentStreamHost = () => {
+  return currentStreamHost;
 };
 
 const pushControllerState = (reason: string, options?: { force?: boolean }) => {
@@ -3509,6 +3599,9 @@ const cleanupSessionOnly = () => {
   resetControllerState(controllerState);
   resetControllerState(frontendControllerState);
   resetNodeControllerState(nodeControllerState);
+  resetNodeControllerState(autopilotControllerState);
+  autopilotControllerActive = false;
+  currentStreamHost = "";
   resetControllerState(lastSubmittedControllerState);
   hasSubmittedControllerState = false;
   pendingDirectControllerState = null;
@@ -3555,6 +3648,7 @@ const buildSessionOptions = (args: StartStreamSessionArgs) => {
   if (!host) {
     throw new Error("streamHost is required.");
   }
+  currentStreamHost = host;
 
   const consoleInfo = args.consoleInfo || {};
   const registKey = (args.registKey || consoleInfo.rpRegistKey || consoleInfo.registKey || "").trim();
@@ -3998,6 +4092,9 @@ export const StreamSessionService = {
   stopSocketServer,
   startSession,
   setControllerStateDirect,
+  setAutopilotControllerState,
+  setAutopilotHumanOverrideHandler,
+  getCurrentStreamHost,
   sendKeyboardCommand,
   setLoginPin,
   setMicrophoneEnabled,

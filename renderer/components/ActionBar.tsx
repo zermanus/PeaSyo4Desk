@@ -34,6 +34,7 @@ type ActionBarProps = {
   touchpadOpacity?: number;
   performanceOpacity?: number;
   onTogglePerformance?: () => void;
+  onToggleGt7Autopilot?: () => void;
   onPressPs?: () => void;
   onLongPressPs?: () => void;
   onAudio?: () => void;
@@ -115,6 +116,18 @@ function ActionBar(props: ActionBarProps) {
                         onPress={() => runAndClose(props.onTogglePerformance)}
                       >
                         {t("Toggle Performance")}
+                      </Button>
+                    ) : null}
+
+                    {isConnected && props.onToggleGt7Autopilot ? (
+                      <Button
+                        size="sm"
+                        variant="flat"
+                        color="primary"
+                        className="justify-center"
+                        onPress={() => runAndClose(props.onToggleGt7Autopilot)}
+                      >
+                        {t("GT7 Autopilot")}
                       </Button>
                     ) : null}
 

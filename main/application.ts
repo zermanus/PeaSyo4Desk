@@ -5,6 +5,7 @@ import Debug from "debug";
 import { createWindow } from "./helpers";
 import Ipc from "./ipc";
 import Authentication from "./authentication";
+import { Gt7AutopilotService } from "./gt7/autopilotService";
 import { defaultSettings } from '../renderer/context/userContext.defaults'
 
 
@@ -249,7 +250,10 @@ export default class Application {
         ? this._mainWindow.show()
         : this.openMainWindow();
     });
-    ElectronApp.on("before-quit", () => (this._isQuitting = true));
+    ElectronApp.on("before-quit", () => {
+      this._isQuitting = true;
+      Gt7AutopilotService.shutdownExisting();
+    });
   }
 
   configureDualSenseWebHidSession() {

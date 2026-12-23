@@ -16,6 +16,7 @@ import ActionBar from "../../components/ActionBar";
 import Alert from "../../components/Alert";
 import Loading from "../../components/Loading";
 import Perform from "../../components/Perform";
+import Gt7AutopilotPanel from "../../components/stream/Gt7AutopilotPanel";
 import BrightnessModal from "../../components/stream/BrightnessModal";
 import Touchpad, {
   type StreamTouchPoint as TouchPoint,
@@ -628,6 +629,8 @@ function StreamPage() {
   const [audioMuted, setAudioMuted] = useState(false);
   const [microphoneEnabled, setMicrophoneEnabled] = useState(false);
   const [showPerformance, setShowPerformance] = useState(false);
+  const [showGt7Autopilot, setShowGt7Autopilot] = useState(false);
+  const [activeStreamHost, setActiveStreamHost] = useState("");
   const [videoReady, setVideoReady] = useState(false);
   const [showActionbar, setShowActionbar] = useState(false);
   const [showTouchpadOverlay, setShowTouchpadOverlay] = useState(false);
@@ -3228,6 +3231,7 @@ function StreamPage() {
           setConnectState("error");
           return;
         }
+        setActiveStreamHost(streamHost);
 
         const apName = String(pendingConfig?.consoleInfo?.apName || "");
         setIsPs5Console(apName ? apName.toUpperCase().includes("PS5") : true);
@@ -3887,6 +3891,7 @@ function StreamPage() {
             disconnectAndStandby={disconnectAndStandbyOnExit}
             onDisconnectAndStandbyChange={handleDisconnectStandbySwitchChange}
             onTogglePerformance={() => setShowPerformance((prev) => !prev)}
+            onToggleGt7Autopilot={() => setShowGt7Autopilot((prev) => !prev)}
             onAdjustBrightness={() => setShowBrightnessModal(true)}
             brightnessLabel={t("Brightness")}
             onAdjustFsr={isFsrEnabled ? () => setShowFsrModal(true) : undefined}
@@ -3905,6 +3910,13 @@ function StreamPage() {
       }
 
       {showPerformance && <Perform connectState={connectState} opacity={performanceOpacity} />}
+      {showGt7Autopilot && (
+        <Gt7AutopilotPanel
+          connectState={connectState}
+          streamHost={activeStreamHost}
+          onClose={() => setShowGt7Autopilot(false)}
+        />
+      )}
 
       <div
         ref={mouseTouchpadFallback.containerRef}

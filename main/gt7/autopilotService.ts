@@ -1,0 +1,1206 @@
+import { app as ElectronApp } from "electron";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+import type Application from "../application";
+import { StreamSessionManager } from "../stream/serviceManager";
+import {
+  GT7_BUTTONS,
+  Gt7HybridController,
+  neutralControllerOutput,
+} from "./controller";
+import { Gt7DiagnosticLogger } from "./logger";
+import {
+  loadOptimizerCheckpoint,
+  OnlineGoldOptimizer,
+  saveOptimizerCheckpoint,
+} from "./residualMlp";
+import { formatFlagsHex } from "./telemetryParser";
+import {
+  deleteTrackProfile,
+  DemoRecorder,
+  listTrackProfiles,
+  loadTrackProfile,
+  saveTrackProfile,
+} from "./trajectory";
+import { Gt7UdpClient } from "./udpClient";
+import {
+  DEFAULT_AUTOPILOT_CONFIG,
+  type AttemptOutcome,
+  type AutopilotConfig,
+  type AutopilotMode,
+  type AutopilotStatusSnapshot,
+  type DrivingPhase,
+  type Gt7ControllerOutput,
+  type Gt7TelemetryFrame,
+  type TrackProfile,
+  type TrackProfileSummary,
+} from "./types";
+
+const STATUS_PUSH_INTERVAL_MS = 100;
+const TRACE_LOG_INTERVAL_MS = 100;
+const OFFTRACK_SUSTAIN_MS = 600;
+const STUCK_SUSTAIN_MS = 3500;
+const RETRY_SETTLE_DELAY_MS = 1800;
+const RESET_WATCHDOG_MS = 8000;
+const COUNTDOWN_DIAG_WINDOW_MS = 5000;
+const COUNTDOWN_DIAG_INTERVAL_MS = 200;
+
+export class Gt7AutopilotService {
+  private static instance: Gt7AutopilotService | null = null;
+
+  private readonly application: Application;
+  private readonly baseDir: string;
+  private readonly profilesDir: string;
+  private readonly modelsDir: string;
+  private readonly configFilePath: string;
+  private readonly logger: Gt7DiagnosticLogger;
+  private readonly udpClient: Gt7UdpClient;
+  private readonly demoRecorder = new DemoRecorder();
+
+  private config: AutopilotConfig = { ...DEFAULT_AUTOPILOT_CONFIG };
+  private mode: AutopilotMode = "idle";
+  private phase: DrivingPhase = "disconnected";
+
+  private activeProfile: TrackProfile | null = null;
+  private optimizer: OnlineGoldOptimizer | null = null;
+  private controller: Gt7HybridController | null = null;
+
+  private lastFrame: Gt7TelemetryFrame | null = null;
+  private lastError: string | null = null;
+  private humanOverrideTriggered = false;
+
+  // Live run telemetry & state machine
+  private attemptStartMs = 0;
+  private attemptTimerStarted = false;
+  private prevLastLapTimeMs = 0;
+  private maxProgressM = 0;
+  private maxAbsLateralErrorM = 0;
+  private sumSqLatErr = 0;
+  private sumSqSpeedErr = 0;
+  private sampleCountRun = 0;
+  private lastProgressM = 0;
+  private lastLateralErrorM = 0;
+  private lastHeadingErrorDeg = 0;
+  private lastVRefKmh = 0;
+  private lastCmdSteer = 0;
+  private lastCmdThrottle = 0;
+  private lastCmdBrake = 0;
+  private offTrackSinceMs: number | null = null;
+  private stuckSinceMs: number | null = null;
+  private lastTraceLogAtMs = 0;
+  private lastStatusPushAtMs = 0;
+  private retryTimers: NodeJS.Timeout[] = [];
+  private resetWatchdogTimer: NodeJS.Timeout | null = null;
+  private resetRequestedAtMs = 0;
+  private resetSawTransition = false;
+  private countdownDiagUntilMs = 0;
+  private lastCountdownDiagAtMs = 0;
+  private statusInterval: NodeJS.Timeout | null = null;
+
+  private lastLapTimeSec: number | null = null;
+  private bestLapTimeSec: number | null = null;
+  private steeringSignWarning = false;
+  private measuredLatencyMs: number | null = null;
+  private latencyJitterMs: number | null = null;
+
+  static getInstance(application: Application): Gt7AutopilotService {
+    if (!Gt7AutopilotService.instance) {
+      Gt7AutopilotService.instance = new Gt7AutopilotService(application);
+    }
+    return Gt7AutopilotService.instance;
+  }
+
+  static shutdownExisting() {
+    if (Gt7AutopilotService.instance) {
+      Gt7AutopilotService.instance.dispose();
+      Gt7AutopilotService.instance = null;
+    }
+  }
+
+  private constructor(application: Application) {
+    this.application = application;
+    this.baseDir = path.join(ElectronApp.getPath("userData"), "gt7-autopilot");
+    this.profilesDir = path.join(this.baseDir, "profiles");
+    this.modelsDir = path.join(this.baseDir, "models");
+    this.configFilePath = path.join(this.baseDir, "config.json");
+
+    for (const dir of [this.baseDir, this.profilesDir, this.modelsDir]) {
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
+    }
+
+    this.logger = new Gt7DiagnosticLogger(this.baseDir);
+    this.loadConfig();
+
+    this.udpClient = new Gt7UdpClient(this.logger, {
+      onFrame: (frame) => this.handleTelemetryFrame(frame),
+      onError: (msg) => {
+        this.lastError = msg;
+        this.pushStatus(true);
+      },
+    });
+
+    StreamSessionManager.setAutopilotHumanOverrideHandler(() => {
+      this.handleHumanOverride();
+    });
+
+    this.statusInterval = setInterval(() => {
+      this.pushStatus(false);
+    }, STATUS_PUSH_INTERVAL_MS);
+
+    this.logger.info("service", "GT7 Autopilot service ready", {
+      baseDir: this.baseDir,
+      profilesDir: this.profilesDir,
+      modelsDir: this.modelsDir,
+    });
+  }
+
+  private loadConfig() {
+    try {
+      if (existsSync(this.configFilePath)) {
+        const saved = JSON.parse(readFileSync(this.configFilePath, "utf8"));
+        this.config = { ...DEFAULT_AUTOPILOT_CONFIG, ...saved };
+      }
+    } catch {
+      // use defaults
+    }
+  }
+
+  private saveConfig() {
+    try {
+      writeFileSync(
+        this.configFilePath,
+        JSON.stringify(this.config, null, 2),
+        "utf8"
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  private clearRetryTimers() {
+    for (const timer of this.retryTimers) {
+      clearTimeout(timer);
+    }
+    this.retryTimers = [];
+    if (this.resetWatchdogTimer) {
+      clearTimeout(this.resetWatchdogTimer);
+      this.resetWatchdogTimer = null;
+    }
+  }
+
+  private startResetWatchdog() {
+    if (this.resetWatchdogTimer) {
+      clearTimeout(this.resetWatchdogTimer);
+      this.resetWatchdogTimer = null;
+    }
+    this.resetWatchdogTimer = setTimeout(() => {
+      this.resetWatchdogTimer = null;
+      if (this.mode !== "auto_gold" || this.phase !== "waiting_reset") {
+        return;
+      }
+      const latestFlags = this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none";
+      const msg = `Reset watchdog timeout (${RESET_WATCHDOG_MS}ms): GT7 did not return to start line after Retry (flags=${latestFlags}). Check menu cursor / retry preset.`;
+      this.lastError = msg;
+      this.logger.error("watchdog", msg, {
+        flags: this.lastFrame?.flags ?? null,
+        pos: this.lastFrame
+          ? [Number(this.lastFrame.posX.toFixed(2)), Number(this.lastFrame.posZ.toFixed(2))]
+          : null,
+        speedKmh: this.lastFrame ? Number((this.lastFrame.speedMps * 3.6).toFixed(1)) : null,
+      });
+      this.stopAutoGold("ABORTED_USER");
+    }, RESET_WATCHDOG_MS);
+  }
+
+  private logCountdownDiag(frame: Gt7TelemetryFrame, distFromStartM: number, stage: string) {
+    const now = frame.receivedAtMs;
+    if (now - this.lastCountdownDiagAtMs < COUNTDOWN_DIAG_INTERVAL_MS) {
+      return;
+    }
+    this.lastCountdownDiagAtMs = now;
+    this.logger.info("countdown-diag", stage, {
+      flags: formatFlagsHex(frame.flags.raw),
+      inRace: frame.flags.inRace,
+      paused: frame.flags.paused,
+      loading: frame.flags.loading,
+      inGear: frame.flags.inGear,
+      speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
+      rpm: Math.round(frame.rpm),
+      throttleRaw: frame.throttleRaw,
+      brakeRaw: frame.brakeRaw,
+      distFromStartM: Number(distFromStartM.toFixed(2)),
+    });
+  }
+
+  private releaseController() {
+    StreamSessionManager.setAutopilotControllerState(null);
+  }
+
+  private sendController(output: Gt7ControllerOutput) {
+    StreamSessionManager.setAutopilotControllerState(output);
+  }
+
+  private resolvePs5Host(overrideHost?: string): string {
+    const candidate =
+      String(overrideHost || "").trim() ||
+      this.config.ps5Host.trim() ||
+      StreamSessionManager.getCurrentStreamHost().trim();
+    return candidate;
+  }
+
+  connectTelemetry(params?: { ps5Host?: string; heartbeatMode?: AutopilotConfig["heartbeatMode"] }) {
+    this.lastError = null;
+    if (params?.heartbeatMode) {
+      this.config.heartbeatMode = params.heartbeatMode;
+    }
+    const host = this.resolvePs5Host(params?.ps5Host);
+    if (!host) {
+      this.lastError = "PS5 IP address is empty. Start streaming or enter PS5 IP.";
+      this.pushStatus(true);
+      return { ok: false, error: this.lastError };
+    }
+    this.config.ps5Host = host;
+    this.saveConfig();
+
+    const started = this.udpClient.start(host, this.config.heartbeatMode);
+    if (started && this.mode === "idle") {
+      this.phase = "telemetry_only";
+    }
+    this.pushStatus(true);
+    return { ok: started, ps5Host: host, error: this.lastError };
+  }
+
+  disconnectTelemetry() {
+    this.stopAutoGold("ABORTED_USER");
+    if (this.mode === "recording_demo") {
+      this.mode = "idle";
+    }
+    this.udpClient.stop();
+    this.phase = "disconnected";
+    this.pushStatus(true);
+    return { ok: true };
+  }
+
+  updateConfig(partial: Partial<AutopilotConfig>) {
+    this.config = { ...this.config, ...partial };
+    this.saveConfig();
+    if (this.controller) {
+      this.controller.updateConfig(this.config);
+    }
+    this.logger.info("config", "Updated autopilot config", partial);
+    this.pushStatus(true);
+    return this.config;
+  }
+
+  startDemoRecording(params: { name: string; ps5Host?: string; heartbeatMode?: AutopilotConfig["heartbeatMode"] }) {
+    this.lastError = null;
+    this.humanOverrideTriggered = false;
+    this.clearRetryTimers();
+    this.releaseController();
+
+    const host = this.resolvePs5Host(params?.ps5Host);
+    if (!this.udpClient.getStats().isRunning) {
+      if (!host) {
+        this.lastError = "PS5 IP address is required before recording demo.";
+        this.pushStatus(true);
+        return { ok: false, error: this.lastError };
+      }
+      this.config.ps5Host = host;
+      if (params?.heartbeatMode) {
+        this.config.heartbeatMode = params.heartbeatMode;
+      }
+      this.saveConfig();
+      this.udpClient.start(host, this.config.heartbeatMode);
+    }
+
+    this.demoRecorder.start(params?.name || "GT7 Demo");
+    this.mode = "recording_demo";
+    this.phase = "recording_wait_motion";
+    this.logger.info("demo", "Started demo replay recording", {
+      name: params?.name || "GT7 Demo",
+      ps5Host: host,
+      heartbeat: this.config.heartbeatMode,
+    });
+    this.pushStatus(true);
+    return { ok: true };
+  }
+
+  stopDemoRecording(save = true): {
+    ok: boolean;
+    profile?: TrackProfileSummary | null;
+    error?: string;
+  } {
+    if (this.mode !== "recording_demo") {
+      return { ok: false, error: "Not currently recording a demo." };
+    }
+
+    this.mode = "idle";
+    this.phase = this.udpClient.getStats().connected
+      ? "telemetry_only"
+      : "disconnected";
+
+    if (!save) {
+      this.logger.info("demo", "Demo recording discarded by user");
+      this.pushStatus(true);
+      return { ok: true, profile: null };
+    }
+
+    const compiled = this.demoRecorder.compile();
+    if (!compiled) {
+      const progress = this.demoRecorder.getProgress();
+      const err = `Demo too short (${progress.pointCount} frames, ${progress.distanceM.toFixed(1)}m). Play the full Gold demo first.`;
+      this.lastError = err;
+      this.logger.warn("demo", err, progress);
+      this.pushStatus(true);
+      return { ok: false, error: err };
+    }
+
+    saveTrackProfile(this.profilesDir, compiled);
+    this.setActiveProfile(compiled);
+
+    this.logger.info("demo", "Saved compiled GT7 TrackProfile", {
+      id: compiled.id,
+      name: compiled.name,
+      carCode: compiled.carCode,
+      totalLengthM: compiled.totalLengthM,
+      demoDurationSec: Number((compiled.demoDurationMs / 1000).toFixed(2)),
+      pointCount: compiled.pointCount,
+      isStandingStart: compiled.isStandingStart,
+      estimatedShiftRpm: compiled.estimatedShiftRpm,
+      packetFormat: compiled.packetFormat,
+      hasSteeringField: compiled.hasSteeringField,
+      steeringSignCorrelation: compiled.steeringSignCorrelation,
+    });
+
+    if (compiled.steeringSignCorrelation < -0.3) {
+      this.logger.warn(
+        "demo",
+        "Negative steering/yaw correlation detected! Check coordinate sign or enable invertSteering if needed.",
+        { steeringSignCorrelation: compiled.steeringSignCorrelation }
+      );
+    }
+
+    this.pushStatus(true);
+    return {
+      ok: true,
+      profile: {
+        id: compiled.id,
+        name: compiled.name,
+        createdAt: compiled.createdAt,
+        updatedAt: compiled.updatedAt,
+        carCode: compiled.carCode,
+        totalLengthM: compiled.totalLengthM,
+        demoDurationMs: compiled.demoDurationMs,
+        pointCount: compiled.pointCount,
+        isStandingStart: compiled.isStandingStart,
+        packetFormat: compiled.packetFormat,
+        hasSteeringField: compiled.hasSteeringField,
+        steeringSignCorrelation: compiled.steeringSignCorrelation,
+        bestLapTimeSec: this.bestLapTimeSec,
+      },
+    };
+  }
+
+  private setActiveProfile(profile: TrackProfile) {
+    this.activeProfile = profile;
+    const savedCheckpoint = loadOptimizerCheckpoint(this.modelsDir, profile.id);
+    if (savedCheckpoint) {
+      this.optimizer = OnlineGoldOptimizer.fromCheckpoint(
+        savedCheckpoint,
+        profile.totalLengthM
+      );
+    } else {
+      this.optimizer = new OnlineGoldOptimizer(profile.id, profile.totalLengthM);
+    }
+    this.bestLapTimeSec = this.optimizer.bestLapTimeSec;
+    const candidate = this.optimizer.getActiveCandidate();
+    this.controller = new Gt7HybridController(
+      profile,
+      this.config,
+      candidate.segments,
+      candidate.mlp
+    );
+  }
+
+  selectProfile(profileId: string) {
+    const profile = loadTrackProfile(this.profilesDir, profileId);
+    if (!profile) {
+      return { ok: false, error: `TrackProfile not found: ${profileId}` };
+    }
+    this.setActiveProfile(profile);
+    this.logger.info("profile", "Selected active TrackProfile", {
+      id: profile.id,
+      name: profile.name,
+      totalLengthM: profile.totalLengthM,
+      carCode: profile.carCode,
+    });
+    this.pushStatus(true);
+    return { ok: true, profileId: profile.id };
+  }
+
+  listProfiles(): TrackProfileSummary[] {
+    const bestTimes: Record<string, number | null> = {};
+    const raw = listTrackProfiles(this.profilesDir);
+    for (const item of raw) {
+      const ckpt = loadOptimizerCheckpoint(this.modelsDir, item.id);
+      bestTimes[item.id] = ckpt?.bestLapTimeSec ?? null;
+    }
+    return listTrackProfiles(this.profilesDir, bestTimes);
+  }
+
+  deleteProfile(profileId: string) {
+    const ok = deleteTrackProfile(this.profilesDir, profileId);
+    if (this.activeProfile?.id === profileId) {
+      this.activeProfile = null;
+      this.optimizer = null;
+      this.controller = null;
+      this.bestLapTimeSec = null;
+    }
+    this.pushStatus(true);
+    return { ok };
+  }
+
+  resetOptimizer(profileId?: string) {
+    const targetId = profileId || this.activeProfile?.id;
+    if (!targetId) {
+      return { ok: false, error: "No profile selected." };
+    }
+    const profile =
+      this.activeProfile?.id === targetId
+        ? this.activeProfile
+        : loadTrackProfile(this.profilesDir, targetId);
+    if (!profile) {
+      return { ok: false, error: "Profile not found." };
+    }
+    this.optimizer = new OnlineGoldOptimizer(profile.id, profile.totalLengthM);
+    this.bestLapTimeSec = null;
+    saveOptimizerCheckpoint(this.modelsDir, this.optimizer);
+    if (this.controller) {
+      const candidate = this.optimizer.getActiveCandidate();
+      this.controller.setPolicy(candidate.segments, candidate.mlp);
+    }
+    this.logger.info("optimizer", "Reset optimizer checkpoint to zero baseline", {
+      profileId: profile.id,
+    });
+    this.pushStatus(true);
+    return { ok: true };
+  }
+
+  startAutoGold(params?: {
+    profileId?: string;
+    goldTargetSec?: number;
+    ps5Host?: string;
+  }) {
+    this.lastError = null;
+    this.humanOverrideTriggered = false;
+    this.clearRetryTimers();
+
+    if (params?.goldTargetSec !== undefined && Number.isFinite(params.goldTargetSec)) {
+      this.config.goldTargetSec = Math.max(1, Number(params.goldTargetSec));
+      this.saveConfig();
+    }
+
+    if (params?.profileId && params.profileId !== this.activeProfile?.id) {
+      const loaded = loadTrackProfile(this.profilesDir, params.profileId);
+      if (!loaded) {
+        this.lastError = `TrackProfile not found: ${params.profileId}`;
+        this.pushStatus(true);
+        return { ok: false, error: this.lastError };
+      }
+      this.setActiveProfile(loaded);
+    }
+
+    if (!this.activeProfile || !this.optimizer || !this.controller) {
+      this.lastError = "Please record or select a demo TrackProfile first.";
+      this.pushStatus(true);
+      return { ok: false, error: this.lastError };
+    }
+
+    const host = this.resolvePs5Host(params?.ps5Host);
+    if (!this.udpClient.getStats().isRunning) {
+      if (!host) {
+        this.lastError = "PS5 IP address is required.";
+        this.pushStatus(true);
+        return { ok: false, error: this.lastError };
+      }
+      this.config.ps5Host = host;
+      this.saveConfig();
+      this.udpClient.start(host, this.config.heartbeatMode);
+    }
+
+    this.controller.updateConfig(this.config);
+    const candidate = this.optimizer.getActiveCandidate();
+    this.controller.setPolicy(candidate.segments, candidate.mlp);
+    this.resetRunMetrics();
+    this.mode = "auto_gold";
+
+    const entryMode = this.config.startEntryMode || "paused_on_retry";
+    this.logger.info("auto-gold", "Started Auto-Gold mode", {
+      profileId: this.activeProfile.id,
+      profileName: this.activeProfile.name,
+      goldTargetSec: this.config.goldTargetSec,
+      startEntryMode: entryMode,
+      attemptNext: this.optimizer.history.length + 1,
+      generation: this.optimizer.generation,
+      config: this.config,
+    });
+
+    if (entryMode === "paused_on_retry") {
+      this.phase = "sync_restart";
+      this.pushStatus(true);
+      this.sendRetrySequence("paused_on_retry", 250);
+    } else if (entryMode === "auto_pause_retry") {
+      this.phase = "sync_restart";
+      this.pushStatus(true);
+      this.sendRetrySequence("options_retry", 250);
+    } else {
+      this.phase = "waiting_start";
+      this.pushStatus(true);
+    }
+    return { ok: true };
+  }
+
+  stopAutoGold(reason: AttemptOutcome = "ABORTED_USER") {
+    if (this.mode !== "auto_gold") {
+      this.releaseController();
+      return { ok: true };
+    }
+    this.clearRetryTimers();
+    this.releaseController();
+
+    if (
+      this.phase === "driving" ||
+      this.phase === "launching"
+    ) {
+      this.finalizeAttempt(reason, null, "Stopped while driving");
+    }
+
+    this.mode = "idle";
+    this.phase = this.udpClient.getStats().connected
+      ? "telemetry_only"
+      : "disconnected";
+    this.logger.info("auto-gold", `Auto-Gold stopped (${reason})`);
+    this.pushStatus(true);
+    return { ok: true };
+  }
+
+  private handleHumanOverride() {
+    if (this.mode !== "auto_gold") {
+      return;
+    }
+    this.humanOverrideTriggered = true;
+    this.logger.warn(
+      "safety",
+      "Human controller input detected — immediately released autopilot control!"
+    );
+    this.stopAutoGold("ABORTED_HUMAN");
+  }
+
+  private resetRunMetrics() {
+    this.controller?.reset();
+    this.attemptStartMs = 0;
+    this.attemptTimerStarted = false;
+    this.prevLastLapTimeMs = this.lastFrame?.lastLapTimeMs ?? 0;
+    this.maxProgressM = 0;
+    this.maxAbsLateralErrorM = 0;
+    this.sumSqLatErr = 0;
+    this.sumSqSpeedErr = 0;
+    this.sampleCountRun = 0;
+    this.lastProgressM = 0;
+    this.lastLateralErrorM = 0;
+    this.lastHeadingErrorDeg = 0;
+    this.lastVRefKmh = 0;
+    this.lastCmdSteer = 0;
+    this.lastCmdThrottle = 0;
+    this.lastCmdBrake = 0;
+    this.offTrackSinceMs = null;
+    this.stuckSinceMs = null;
+  }
+
+  private handleTelemetryFrame(frame: Gt7TelemetryFrame) {
+    this.lastFrame = frame;
+
+    if (this.mode === "recording_demo") {
+      const res = this.demoRecorder.pushFrame(frame);
+      if (res.motionJustStarted) {
+        this.phase = "recording_active";
+        this.logger.info("demo", "Demo motion detected — recording started", {
+          startPos: [
+            Number(frame.posX.toFixed(2)),
+            Number(frame.posZ.toFixed(2)),
+          ],
+          initialSpeedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
+          flags: formatFlagsHex(frame.flags.raw),
+        });
+      }
+      if (res.loopDetectedNow) {
+        const progress = this.demoRecorder.getProgress();
+        this.logger.info(
+          "demo",
+          "Auto-detected loop/teleport jump — pausing sample collection so you can save",
+          { distanceM: Number(progress.distanceM.toFixed(1)), points: progress.pointCount }
+        );
+      }
+      return;
+    }
+
+    if (this.mode !== "auto_gold" || !this.activeProfile || !this.controller) {
+      return;
+    }
+
+    const now = frame.receivedAtMs;
+    const distFromStart = Math.hypot(
+      frame.posX - this.activeProfile.startX,
+      frame.posZ - this.activeProfile.startZ
+    );
+
+    if (this.phase === "waiting_reset") {
+      this.logCountdownDiag(frame, distFromStart, "waiting_reset");
+      if (
+        frame.flags.loading ||
+        frame.flags.paused ||
+        now - this.resetRequestedAtMs >= 900
+      ) {
+        this.resetSawTransition = true;
+      }
+
+      const returnedToStart =
+        this.resetSawTransition &&
+        frame.flags.inRace &&
+        !frame.flags.paused &&
+        !frame.flags.loading &&
+        distFromStart < 45;
+
+      if (returnedToStart) {
+        if (this.resetWatchdogTimer) {
+          clearTimeout(this.resetWatchdogTimer);
+          this.resetWatchdogTimer = null;
+        }
+        this.resetRunMetrics();
+        this.countdownDiagUntilMs = now + COUNTDOWN_DIAG_WINDOW_MS;
+        this.lastCountdownDiagAtMs = 0;
+        this.phase = "launching";
+        this.logger.info(
+          "auto-gold",
+          "Deterministic reset confirmed via telemetry — launching",
+          {
+            distFromStartM: Number(distFromStart.toFixed(2)),
+            flags: formatFlagsHex(frame.flags.raw),
+            speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
+          }
+        );
+        this.pushStatus(true);
+      }
+      return;
+    }
+
+    if (this.phase === "waiting_start") {
+      const readyToLaunch =
+        frame.flags.inRace &&
+        !frame.flags.paused &&
+        !frame.flags.loading &&
+        distFromStart < 45;
+      if (readyToLaunch) {
+        this.resetRunMetrics();
+        this.countdownDiagUntilMs = now + COUNTDOWN_DIAG_WINDOW_MS;
+        this.lastCountdownDiagAtMs = 0;
+        this.phase = "launching";
+        this.logger.info("auto-gold", "Start zone & active race flags detected — launching", {
+          distFromStartM: Number(distFromStart.toFixed(2)),
+          flags: formatFlagsHex(frame.flags.raw),
+        });
+      }
+      return;
+    }
+
+    if (this.phase !== "launching" && this.phase !== "driving") {
+      return;
+    }
+
+    if (now <= this.countdownDiagUntilMs) {
+      this.logCountdownDiag(frame, distFromStart, this.phase);
+    }
+
+    // Run 60Hz hybrid controller
+    const stepResult = this.controller.step(frame);
+    const { output, debug } = stepResult;
+    this.sendController(output);
+
+    this.lastProgressM = debug.s;
+    this.lastLateralErrorM = debug.lateralErrorM;
+    this.lastHeadingErrorDeg = (debug.headingErrorRad * 180) / Math.PI;
+    this.lastVRefKmh = debug.vRefMps * 3.6;
+    this.lastCmdSteer = debug.steerCmd;
+    this.lastCmdThrottle = debug.throttleCmd;
+    this.lastCmdBrake = debug.brakeCmd;
+    this.measuredLatencyMs = debug.measuredLatencyMs;
+    this.latencyJitterMs = debug.latencyJitterMs;
+    if (debug.steeringSignWarning && !this.steeringSignWarning) {
+      this.logger.warn(
+        "diagnostics",
+        "Steering sign watchdog alert: commanded steer disagrees with measured yaw rate >72% of frames! Consider enabling Invert Steering."
+      );
+    }
+    this.steeringSignWarning = debug.steeringSignWarning;
+
+    if (!this.attemptTimerStarted && (frame.speedMps > 0.6 || debug.s > 2.0)) {
+      this.attemptTimerStarted = true;
+      this.attemptStartMs = now;
+      this.phase = "driving";
+    }
+
+    if (debug.s > this.maxProgressM) {
+      this.maxProgressM = debug.s;
+    }
+    const absLat = Math.abs(debug.lateralErrorM);
+    if (absLat > this.maxAbsLateralErrorM) {
+      this.maxAbsLateralErrorM = absLat;
+    }
+    if (this.phase === "driving") {
+      this.sumSqLatErr += debug.lateralErrorM * debug.lateralErrorM;
+      const spdErr = debug.vTargetMps - frame.speedMps;
+      this.sumSqSpeedErr += spdErr * spdErr;
+      this.sampleCountRun += 1;
+    }
+
+    // 10Hz compact trace log
+    if (now - this.lastTraceLogAtMs >= TRACE_LOG_INTERVAL_MS) {
+      this.lastTraceLogAtMs = now;
+      this.logger.trace("drive", {
+        s: Number(debug.s.toFixed(1)),
+        v: Number((frame.speedMps * 3.6).toFixed(1)),
+        vRef: Number((debug.vRefMps * 3.6).toFixed(1)),
+        ey: Number(debug.lateralErrorM.toFixed(2)),
+        ep: Number(this.lastHeadingErrorDeg.toFixed(1)),
+        curv: Number(debug.curvature.toFixed(4)),
+        g: frame.currentGear,
+        rpm: Math.round(frame.rpm),
+        slipR: Number(frame.wheelSlipRear.toFixed(3)),
+        st: Number(debug.steerCmd.toFixed(3)),
+        r2: output.r2State,
+        l2: output.l2State,
+        sh: debug.shiftAction,
+        f: formatFlagsHex(frame.flags.raw),
+      });
+    }
+
+    const totalLen = this.activeProfile.totalLengthM;
+    const progressRatio = totalLen > 0 ? this.maxProgressM / totalLen : 0;
+
+    // Finish detection
+    const lapTimeUpdated =
+      frame.lastLapTimeMs > 0 && frame.lastLapTimeMs !== this.prevLastLapTimeMs;
+    const crossedFinish =
+      progressRatio >= 0.7 && debug.s >= totalLen - 12;
+
+    if (crossedFinish || (lapTimeUpdated && progressRatio >= 0.6)) {
+      const elapsedSec = this.attemptTimerStarted
+        ? (now - this.attemptStartMs) / 1000
+        : null;
+      const gt7LapSec =
+        lapTimeUpdated && frame.lastLapTimeMs > 1000
+          ? frame.lastLapTimeMs / 1000
+          : null;
+      const finalLapSec = gt7LapSec ?? elapsedSec;
+      const isGold =
+        finalLapSec !== null && finalLapSec <= this.config.goldTargetSec;
+      this.finalizeAttempt(
+        isGold ? "GOLD" : "COMPLETED",
+        finalLapSec,
+        gt7LapSec !== null
+          ? "Lap completed (GT7 lap timer)"
+          : "Lap completed (monotonic timer)"
+      );
+      return;
+    }
+
+    // Fail detection: sustained off-track
+    if (absLat > this.config.maxOffTrackM && this.phase === "driving") {
+      if (this.offTrackSinceMs === null) {
+        this.offTrackSinceMs = now;
+      } else if (now - this.offTrackSinceMs >= OFFTRACK_SUSTAIN_MS) {
+        this.finalizeAttempt(
+          "FAILED_OFFTRACK",
+          null,
+          `Off-track |e_y|=${absLat.toFixed(2)}m > ${this.config.maxOffTrackM}m`
+        );
+        return;
+      }
+    } else {
+      this.offTrackSinceMs = null;
+    }
+
+    // Fail detection: stuck / stopped mid-track
+    if (
+      this.maxProgressM > 15 &&
+      frame.speedMps < 1.2 &&
+      this.phase === "driving"
+    ) {
+      if (this.stuckSinceMs === null) {
+        this.stuckSinceMs = now;
+      } else if (now - this.stuckSinceMs >= STUCK_SUSTAIN_MS) {
+        this.finalizeAttempt(
+          "FAILED_STUCK",
+          null,
+          `Stuck at s=${debug.s.toFixed(1)}m (speed < 1.2 m/s)`
+        );
+        return;
+      }
+    } else {
+      this.stuckSinceMs = null;
+    }
+
+    // Fail detection: game paused / left race mid-run
+    if (
+      this.maxProgressM > 15 &&
+      progressRatio < 0.85 &&
+      (!frame.flags.inRace || frame.flags.paused)
+    ) {
+      this.finalizeAttempt(
+        "FAILED_GAME_FLAG",
+        null,
+        `Race flag dropped/paused (${formatFlagsHex(frame.flags.raw)}) at s=${debug.s.toFixed(1)}m`
+      );
+    }
+  }
+
+  private finalizeAttempt(
+    outcome: AttemptOutcome,
+    lapTimeSec: number | null,
+    note: string
+  ) {
+    this.releaseController();
+    if (!this.activeProfile || !this.optimizer || !this.controller) {
+      return;
+    }
+
+    const totalLen = this.activeProfile.totalLengthM;
+    const progressRatio = totalLen > 0 ? Math.min(1, this.maxProgressM / totalLen) : 0;
+    const rmsLat =
+      this.sampleCountRun > 0
+        ? Math.sqrt(this.sumSqLatErr / this.sampleCountRun)
+        : 0;
+    const rmsSpeed =
+      this.sampleCountRun > 0
+        ? Math.sqrt(this.sumSqSpeedErr / this.sampleCountRun)
+        : 0;
+    const failSegIdx =
+      outcome === "FAILED_OFFTRACK" ||
+      outcome === "FAILED_STUCK" ||
+      outcome === "FAILED_GAME_FLAG"
+        ? this.optimizer.getSegmentIndex(this.lastProgressM)
+        : null;
+
+    if (lapTimeSec !== null) {
+      this.lastLapTimeSec = Number(lapTimeSec.toFixed(3));
+    }
+
+    const summary = this.optimizer.recordAttemptAndPrepareNext({
+      timestamp: new Date().toISOString(),
+      outcome,
+      lapTimeSec: lapTimeSec !== null ? Number(lapTimeSec.toFixed(3)) : null,
+      goldTargetSec: this.config.goldTargetSec,
+      maxProgressM: Number(this.maxProgressM.toFixed(1)),
+      progressRatio: Number(progressRatio.toFixed(4)),
+      maxAbsLateralErrorM: Number(this.maxAbsLateralErrorM.toFixed(2)),
+      rmsLateralErrorM: Number(rmsLat.toFixed(2)),
+      rmsSpeedErrorMps: Number(rmsSpeed.toFixed(2)),
+      failSegmentIndex: failSegIdx,
+      note,
+    });
+
+    this.bestLapTimeSec = this.optimizer.bestLapTimeSec;
+    saveOptimizerCheckpoint(this.modelsDir, this.optimizer);
+
+    const nextCandidate = this.optimizer.getActiveCandidate();
+    this.controller.setPolicy(nextCandidate.segments, nextCandidate.mlp);
+
+    this.logger.info("attempt", `Attempt #${summary.attempt}: ${summary.outcome}`, summary);
+
+    if (outcome === "GOLD") {
+      this.phase = "gold_achieved";
+      this.mode = "idle";
+      this.logger.info(
+        "auto-gold",
+        `GOLD ACHIEVED! Lap=${summary.lapTimeSec}s <= Target=${summary.goldTargetSec}s`
+      );
+      this.pushStatus(true);
+      return;
+    }
+
+    if (outcome === "ABORTED_HUMAN" || outcome === "ABORTED_USER") {
+      return;
+    }
+
+    this.phase = outcome === "COMPLETED" ? "finished" : "failed";
+    this.pushStatus(true);
+
+    if (this.config.autoRetry) {
+      this.scheduleAutoRetry(outcome);
+    }
+  }
+
+  private sendRetrySequence(
+    strategy: "paused_on_retry" | "options_retry" | "finish_retry",
+    settleDelayMs: number
+  ) {
+    this.clearRetryTimers();
+
+    const frame = this.lastFrame;
+    this.logger.info("retry", `Starting retry sequence: ${strategy}`, {
+      settleDelayMs,
+      flagsHex: frame ? formatFlagsHex(frame.flags.raw) : "none",
+      inRace: frame?.flags.inRace ?? null,
+      paused: frame?.flags.paused ?? null,
+      loading: frame?.flags.loading ?? null,
+      speedKmh: frame ? Number((frame.speedMps * 3.6).toFixed(1)) : null,
+      pauseRetryDpadRightCount: this.config.pauseRetryDpadRightCount,
+      finishRetryDpadOffset: this.config.finishRetryDpadOffset,
+    });
+
+    const pulseButton = (label: string, mask: number, holdMs = 120) => {
+      this.logger.info("retry", `Sending button pulse: ${label}`, {
+        flagsHex: this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none",
+      });
+      const down = neutralControllerOutput();
+      down.buttons = mask;
+      this.sendController(down);
+      const upTimer = setTimeout(() => {
+        if (this.mode !== "auto_gold") return;
+        this.sendController(neutralControllerOutput());
+      }, holdMs);
+      this.retryTimers.push(upTimer);
+    };
+
+    const schedule = (delayMs: number, fn: () => void) => {
+      const timer = setTimeout(() => {
+        if (this.mode !== "auto_gold") return;
+        fn();
+      }, delayMs);
+      this.retryTimers.push(timer);
+    };
+
+    const enterWaitingReset = () => {
+      this.releaseController();
+      this.resetRunMetrics();
+      this.resetRequestedAtMs = performance.now();
+      this.resetSawTransition = false;
+      this.lastCountdownDiagAtMs = 0;
+      this.phase = "waiting_reset";
+      this.startResetWatchdog();
+      this.pushStatus(true);
+    };
+
+    if (strategy === "paused_on_retry") {
+      if (this.udpClient.getStats().connected && frame && !frame.flags.paused) {
+        this.logger.warn(
+          "retry",
+          "paused_on_retry selected, but telemetry flags.paused is false. Proceeding with CROSS press so real-PS5 log can verify GT7 pause flag behavior.",
+          { flagsHex: formatFlagsHex(frame.flags.raw) }
+        );
+      }
+      schedule(settleDelayMs, () => pulseButton("CROSS (confirm Retry)", GT7_BUTTONS.CROSS));
+      schedule(settleDelayMs + 250, enterWaitingReset);
+      return;
+    }
+
+    if (strategy === "options_retry") {
+      let cursorMs = settleDelayMs;
+      const alreadyPaused = Boolean(frame?.flags.paused);
+      if (!alreadyPaused) {
+        schedule(cursorMs, () => pulseButton("OPTIONS (open pause menu)", GT7_BUTTONS.OPTIONS));
+        cursorMs += 600;
+        schedule(cursorMs, () => {
+          this.logger.info("retry", "Post-OPTIONS pause state check", {
+            paused: this.lastFrame?.flags.paused ?? null,
+            flagsHex: this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none",
+          });
+        });
+      } else {
+        this.logger.info("retry", "Already paused per telemetry — skipping OPTIONS pulse");
+      }
+
+      const rightCount = Math.max(
+        0,
+        Math.min(4, Math.round(Number(this.config.pauseRetryDpadRightCount ?? 1)))
+      );
+      for (let i = 0; i < rightCount; i += 1) {
+        cursorMs += 280;
+        schedule(cursorMs, () =>
+          pulseButton(`DPAD_RIGHT #${i + 1}`, GT7_BUTTONS.DPAD_RIGHT)
+        );
+      }
+
+      cursorMs += 280;
+      schedule(cursorMs, () => pulseButton("CROSS (confirm Retry)", GT7_BUTTONS.CROSS));
+      schedule(cursorMs + 250, enterWaitingReset);
+      return;
+    }
+
+    // finish_retry
+    let cursorMs = settleDelayMs;
+    const offset = Math.max(
+      -4,
+      Math.min(4, Math.round(Number(this.config.finishRetryDpadOffset ?? 0)))
+    );
+    const offsetDirMask = offset < 0 ? GT7_BUTTONS.DPAD_LEFT : GT7_BUTTONS.DPAD_RIGHT;
+    const offsetLabel = offset < 0 ? "DPAD_LEFT" : "DPAD_RIGHT";
+    const offsetCount = Math.abs(offset);
+    for (let i = 0; i < offsetCount; i += 1) {
+      schedule(cursorMs, () =>
+        pulseButton(`${offsetLabel} #${i + 1}`, offsetDirMask)
+      );
+      cursorMs += 280;
+    }
+    schedule(cursorMs, () => pulseButton("CROSS #1", GT7_BUTTONS.CROSS));
+    cursorMs += 750;
+    schedule(cursorMs, () => pulseButton("CROSS #2", GT7_BUTTONS.CROSS));
+    schedule(cursorMs + 250, enterWaitingReset);
+  }
+
+  private scheduleAutoRetry(outcome: AttemptOutcome) {
+    this.clearRetryTimers();
+    this.phase = "retrying";
+
+    const useOptionsRetry =
+      this.config.retryPreset === "options_retry" ||
+      (this.config.retryPreset === "auto" &&
+        (outcome === "FAILED_OFFTRACK" || outcome === "FAILED_STUCK") &&
+        Boolean(this.lastFrame?.flags.inRace && !this.lastFrame?.flags.paused));
+
+    this.logger.info("retry", "Scheduling auto-retry after attempt", {
+      preset: this.config.retryPreset,
+      strategy: useOptionsRetry ? "options_retry" : "finish_retry",
+      outcome,
+    });
+
+    if (useOptionsRetry) {
+      this.sendRetrySequence("options_retry", 600);
+    } else {
+      this.sendRetrySequence("finish_retry", RETRY_SETTLE_DELAY_MS);
+    }
+  }
+
+  getStatus(): AutopilotStatusSnapshot {
+    const udpStats = this.udpClient.getStats();
+    const rec = this.demoRecorder.getProgress();
+    const frame = this.lastFrame;
+
+    return {
+      mode: this.mode,
+      phase: this.phase,
+      telemetryConnected: udpStats.connected,
+      packetHz: udpStats.packetHz,
+      packetFormat: udpStats.packetFormat,
+      heartbeatMode: udpStats.activeHeartbeat,
+      ps5Host: udpStats.ps5Host || this.config.ps5Host || StreamSessionManager.getCurrentStreamHost(),
+      activeProfileId: this.activeProfile?.id ?? null,
+      activeProfileName: this.activeProfile?.name ?? null,
+      carCode: frame?.carCode ?? this.activeProfile?.carCode ?? 0,
+      speedKmh: frame ? Number((frame.speedMps * 3.6).toFixed(1)) : 0,
+      rpm: frame ? Math.round(frame.rpm) : 0,
+      gear: frame?.currentGear ?? 0,
+      progressM: Number(this.lastProgressM.toFixed(1)),
+      totalLengthM: this.activeProfile?.totalLengthM ?? 0,
+      lateralErrorM: Number(this.lastLateralErrorM.toFixed(2)),
+      headingErrorDeg: Number(this.lastHeadingErrorDeg.toFixed(1)),
+      vRefKmh: Number(this.lastVRefKmh.toFixed(1)),
+      cmdSteer: Number(this.lastCmdSteer.toFixed(3)),
+      cmdThrottle: Number(this.lastCmdThrottle.toFixed(2)),
+      cmdBrake: Number(this.lastCmdBrake.toFixed(2)),
+      measuredLatencyMs: this.measuredLatencyMs,
+      latencyJitterMs: this.latencyJitterMs,
+      attemptCount: this.optimizer?.history.length ?? 0,
+      bestLapTimeSec: this.bestLapTimeSec,
+      lastLapTimeSec: this.lastLapTimeSec,
+      goldTargetSec: this.config.goldTargetSec,
+      recordingPoints: rec.pointCount,
+      recordingDistanceM: Number(rec.distanceM.toFixed(1)),
+      recordingDurationSec: Number(rec.durationSec.toFixed(1)),
+      recordingAutoLoopDetected: rec.autoLoopDetected,
+      flagsHex: frame ? formatFlagsHex(frame.flags.raw) : "----",
+      steeringSignWarning: this.steeringSignWarning,
+      humanOverrideTriggered: this.humanOverrideTriggered,
+      lastError: this.lastError,
+      optimizerGeneration: this.optimizer?.generation ?? 0,
+      config: { ...this.config },
+      logFilePath: this.logger.getLogFilePath(),
+      recentLogs: this.logger.getRecentLines().slice(-80),
+    };
+  }
+
+  private pushStatus(force: boolean) {
+    const now = performance.now();
+    if (!force && now - this.lastStatusPushAtMs < STATUS_PUSH_INTERVAL_MS - 5) {
+      return;
+    }
+    this.lastStatusPushAtMs = now;
+
+    const webContents = this.application?._mainWindow?.webContents;
+    if (!webContents || webContents.isDestroyed()) {
+      return;
+    }
+
+    try {
+      webContents.send("gt7-autopilot-status", this.getStatus());
+    } catch {
+      // ignore closed window
+    }
+  }
+
+  getLogsDir(): string {
+    return this.logger.getLogsDir();
+  }
+
+  exportDiagnosticBundle(targetPath: string) {
+    let logContent = "";
+    try {
+      logContent = readFileSync(this.logger.getLogFilePath(), "utf8");
+    } catch {
+      logContent = this.logger.getRecentLines().join("\n");
+    }
+
+    const bundle = {
+      exportedAt: new Date().toISOString(),
+      status: this.getStatus(),
+      activeProfileMeta: this.activeProfile
+        ? {
+            id: this.activeProfile.id,
+            name: this.activeProfile.name,
+            carCode: this.activeProfile.carCode,
+            totalLengthM: this.activeProfile.totalLengthM,
+            demoDurationMs: this.activeProfile.demoDurationMs,
+            pointCount: this.activeProfile.pointCount,
+            isStandingStart: this.activeProfile.isStandingStart,
+            estimatedShiftRpm: this.activeProfile.estimatedShiftRpm,
+            packetFormat: this.activeProfile.packetFormat,
+            hasSteeringField: this.activeProfile.hasSteeringField,
+            steeringSignCorrelation: this.activeProfile.steeringSignCorrelation,
+          }
+        : null,
+      optimizerHistory: this.optimizer?.history ?? [],
+      logFilePath: this.logger.getLogFilePath(),
+      logContent,
+    };
+
+    writeFileSync(targetPath, JSON.stringify(bundle, null, 2), "utf8");
+    this.logger.info("export", "Exported diagnostic bundle", { targetPath });
+    return { ok: true, filePath: targetPath };
+  }
+
+  dispose() {
+    this.clearRetryTimers();
+    if (this.statusInterval) {
+      clearInterval(this.statusInterval);
+      this.statusInterval = null;
+    }
+    this.releaseController();
+    StreamSessionManager.setAutopilotHumanOverrideHandler(null);
+    this.udpClient.stop();
+    this.logger.info("service", "GT7 Autopilot service disposed");
+    this.logger.close();
+  }
+}

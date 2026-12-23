@@ -16,6 +16,10 @@ import ActionBar from "../../components/ActionBar";
 import Alert from "../../components/Alert";
 import Loading from "../../components/Loading";
 import Perform from "../../components/Perform";
+import Ff7rbAssistPanel, {
+  Ff7rbVisionOverlay,
+  type Ff7rbAssistStatus,
+} from "../../components/stream/Ff7rbAssistPanel";
 import BrightnessModal from "../../components/stream/BrightnessModal";
 import Touchpad, {
   type StreamTouchPoint as TouchPoint,
@@ -628,6 +632,8 @@ function StreamPage() {
   const [audioMuted, setAudioMuted] = useState(false);
   const [microphoneEnabled, setMicrophoneEnabled] = useState(false);
   const [showPerformance, setShowPerformance] = useState(false);
+  const [showFf7rbAssist, setShowFf7rbAssist] = useState(false);
+  const [ff7rbStatus, setFf7rbStatus] = useState<Ff7rbAssistStatus | null>(null);
   const [videoReady, setVideoReady] = useState(false);
   const [showActionbar, setShowActionbar] = useState(false);
   const [showTouchpadOverlay, setShowTouchpadOverlay] = useState(false);
@@ -3887,6 +3893,7 @@ function StreamPage() {
             disconnectAndStandby={disconnectAndStandbyOnExit}
             onDisconnectAndStandbyChange={handleDisconnectStandbySwitchChange}
             onTogglePerformance={() => setShowPerformance((prev) => !prev)}
+            onToggleFf7rbAssist={() => setShowFf7rbAssist((prev) => !prev)}
             onAdjustBrightness={() => setShowBrightnessModal(true)}
             brightnessLabel={t("Brightness")}
             onAdjustFsr={isFsrEnabled ? () => setShowFsrModal(true) : undefined}
@@ -3905,6 +3912,14 @@ function StreamPage() {
       }
 
       {showPerformance && <Perform connectState={connectState} opacity={performanceOpacity} />}
+      <Ff7rbVisionOverlay status={ff7rbStatus} />
+      {showFf7rbAssist && (
+        <Ff7rbAssistPanel
+          connectState={connectState}
+          onClose={() => setShowFf7rbAssist(false)}
+          onStatusUpdate={setFf7rbStatus}
+        />
+      )}
 
       <div
         ref={mouseTouchpadFallback.containerRef}

@@ -1,6 +1,8 @@
 import Application from './application'
 import IpcApp from './ipc/app'
 import IpcSettings from './ipc/settings'
+import IpcFf7rb from './ipc/ff7rb'
+import { Ff7rbAssistService } from './ff7rb/assistService'
 import { StreamSessionManager } from './stream/serviceManager'
 
 import { ipcMain } from 'electron'
@@ -8,6 +10,7 @@ import { ipcMain } from 'electron'
 interface IpcChannels {
     app: IpcApp;
     settings: IpcSettings;
+    ff7rb: IpcFf7rb;
 }
 
 export default class Ipc {
@@ -30,6 +33,7 @@ export default class Ipc {
         this._channels = {
             app: new IpcApp(this._application),
             settings: new IpcSettings(this._application),
+            ff7rb: new IpcFf7rb(this._application),
         }
 
         for(const channel in this._channels){
@@ -71,6 +75,10 @@ export default class Ipc {
 
         ipcMain.on("stream-video-rendered", (_event, sampleId) => {
             StreamSessionManager.notifyVideoFrameRendered(sampleId)
+        })
+
+        ipcMain.on("ff7rb-vision-sample", (_event, snapshot) => {
+            Ff7rbAssistService.getExistingInstance()?.handleRendererVisionSample(snapshot)
         })
 
         ipcMain.on("stream-keyboard-command", (_event, command) => {

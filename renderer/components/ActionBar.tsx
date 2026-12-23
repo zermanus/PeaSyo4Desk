@@ -34,6 +34,7 @@ type ActionBarProps = {
   touchpadOpacity?: number;
   performanceOpacity?: number;
   onTogglePerformance?: () => void;
+  onToggleFf7rbAssist?: () => void;
   onPressPs?: () => void;
   onLongPressPs?: () => void;
   onAudio?: () => void;
@@ -115,6 +116,18 @@ function ActionBar(props: ActionBarProps) {
                         onPress={() => runAndClose(props.onTogglePerformance)}
                       >
                         {t("Toggle Performance")}
+                      </Button>
+                    ) : null}
+
+                    {isConnected && props.onToggleFf7rbAssist ? (
+                      <Button
+                        size="sm"
+                        variant="flat"
+                        color="primary"
+                        className="justify-center"
+                        onPress={() => runAndClose(props.onToggleFf7rbAssist)}
+                      >
+                        {t("FF7R Assist")}
                       </Button>
                     ) : null}
 

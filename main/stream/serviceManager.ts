@@ -11,6 +11,18 @@ const services: Record<StreamSessionMode, SessionService> = {
 };
 
 let activeMode: StreamSessionMode = "ffmpeg";
+let savedAutopilotHumanInputHandler: Parameters<
+  SessionService["setAutopilotHumanInputHandler"]
+>[0] = null;
+let savedHumanInputObserver: Parameters<
+  SessionService["setHumanInputObserver"]
+>[0] = null;
+let savedVideoFrameObserver: Parameters<
+  SessionService["setVideoFrameObserver"]
+>[0] = null;
+let savedTriggerEffectsObserver: Parameters<
+  SessionService["setTriggerEffectsObserver"]
+>[0] = null;
 
 const resolveMode = (data: any): StreamSessionMode => {
   if (process.platform === "linux") {
@@ -38,8 +50,16 @@ export const StreamSessionManager = {
   async startSession(data: any) {
     const nextMode = resolveMode(data);
     if (nextMode !== activeMode) {
+      services[activeMode].setAutopilotHumanInputHandler(null);
+      services[activeMode].setHumanInputObserver(null);
+      services[activeMode].setVideoFrameObserver(null);
+      services[activeMode].setTriggerEffectsObserver(null);
       await services[activeMode].stopSession(false).catch(() => undefined);
       activeMode = nextMode;
+      services[activeMode].setAutopilotHumanInputHandler(savedAutopilotHumanInputHandler);
+      services[activeMode].setHumanInputObserver(savedHumanInputObserver);
+      services[activeMode].setVideoFrameObserver(savedVideoFrameObserver);
+      services[activeMode].setTriggerEffectsObserver(savedTriggerEffectsObserver);
     }
 
     return services[activeMode].startSession(data);
@@ -61,6 +81,39 @@ export const StreamSessionManager = {
   },
   setControllerStateDirect(state: any) {
     getActiveService().setControllerStateDirect(state);
+  },
+  setAutopilotControllerState(state: any) {
+    getActiveService().setAutopilotControllerState(state);
+  },
+  setAutopilotHumanInputHandler(
+    handler: Parameters<SessionService["setAutopilotHumanInputHandler"]>[0]
+  ) {
+    savedAutopilotHumanInputHandler = handler;
+    services[activeMode].setAutopilotHumanInputHandler(handler);
+  },
+  setHumanInputObserver(
+    observer: Parameters<SessionService["setHumanInputObserver"]>[0]
+  ) {
+    savedHumanInputObserver = observer;
+    services[activeMode].setHumanInputObserver(observer);
+  },
+  setVideoFrameObserver(
+    observer: Parameters<SessionService["setVideoFrameObserver"]>[0]
+  ) {
+    savedVideoFrameObserver = observer;
+    services[activeMode].setVideoFrameObserver(observer);
+  },
+  setTriggerEffectsObserver(
+    observer: Parameters<SessionService["setTriggerEffectsObserver"]>[0]
+  ) {
+    savedTriggerEffectsObserver = observer;
+    services[activeMode].setTriggerEffectsObserver(observer);
+  },
+  getCurrentStreamHost() {
+    return getActiveService().getCurrentStreamHost();
+  },
+  getVideoTransportInfo() {
+    return getActiveService().getVideoTransportInfo();
   },
   sendKeyboardCommand(command: any) {
     (getActiveService() as any).sendKeyboardCommand(command);

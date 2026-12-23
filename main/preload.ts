@@ -73,6 +73,10 @@ export const Preload = {
         ipcRenderer.send("stream-video-rendered", sampleId)
     },
 
+    sendFf7rbVisionSample(snapshot: any){
+        ipcRenderer.send("ff7rb-vision-sample", snapshot)
+    },
+
     sendStreamKeyboardCommand(command){
         ipcRenderer.send("stream-keyboard-command", command)
     },

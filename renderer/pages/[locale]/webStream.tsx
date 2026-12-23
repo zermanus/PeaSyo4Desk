@@ -16,6 +16,11 @@ import ActionBar from "../../components/ActionBar";
 import Alert from "../../components/Alert";
 import Loading from "../../components/Loading";
 import Perform from "../../components/Perform";
+import Ff7rbAssistPanel, {
+  Ff7rbVisionOverlay,
+  type Ff7rbAssistStatus,
+} from "../../components/stream/Ff7rbAssistPanel";
+import { sampleVideoFrameForCrunch } from "../../lib/ff7rbWebVision";
 import BrightnessModal from "../../components/stream/BrightnessModal";
 import Touchpad, {
   type StreamTouchPoint as TouchPoint,
@@ -777,6 +782,17 @@ function StreamPage() {
   const [audioMuted, setAudioMuted] = useState(false);
   const [microphoneEnabled, setMicrophoneEnabled] = useState(false);
   const [showPerformance, setShowPerformance] = useState(false);
+  const [showFf7rbAssist, setShowFf7rbAssist] = useState(false);
+  const [ff7rbStatus, setFf7rbStatus] = useState<Ff7rbAssistStatus | null>(null);
+  const ff7rbVisionNeededRef = useRef(false);
+  const ff7rbLastSampleAtRef = useRef(0);
+  const handleFf7rbStatusUpdate = useCallback((next: Ff7rbAssistStatus) => {
+    setFf7rbStatus(next);
+    ff7rbVisionNeededRef.current = !!(
+      (next?.crunch?.active && next?.crunch?.config?.mode === "auto_vision") ||
+      next?.crunch?.config?.showDebugOverlay
+    );
+  }, []);
   const [videoReady, setVideoReady] = useState(false);
   const [showActionbar, setShowActionbar] = useState(false);
   const [showTouchpadOverlay, setShowTouchpadOverlay] = useState(false);
@@ -4030,6 +4046,17 @@ function StreamPage() {
 
         ctx.drawImage(decodedVideoFrame, 0, 0, canvas.width, canvas.height);
 
+        if (ff7rbVisionNeededRef.current) {
+          const sampleNow = performance.now();
+          if (sampleNow - ff7rbLastSampleAtRef.current >= 28) {
+            ff7rbLastSampleAtRef.current = sampleNow;
+            const snapshot = sampleVideoFrameForCrunch(decodedVideoFrame, sampleNow);
+            if (snapshot) {
+              Ipc.sendFf7rbVisionSample(snapshot);
+            }
+          }
+        }
+
         if (fsrEnabledRef.current) {
           drawFsrFrame();
         }
@@ -4904,6 +4931,7 @@ function StreamPage() {
             disconnectAndStandby={disconnectAndStandbyOnExit}
             onDisconnectAndStandbyChange={handleDisconnectStandbySwitchChange}
             onTogglePerformance={() => setShowPerformance((prev) => !prev)}
+            onToggleFf7rbAssist={() => setShowFf7rbAssist((prev) => !prev)}
             onAdjustBrightness={() => setShowBrightnessModal(true)}
             brightnessLabel={t("Brightness")}
             onAdjustFsr={isFsrEnabled ? () => setShowFsrModal(true) : undefined}
@@ -4922,6 +4950,14 @@ function StreamPage() {
       }
 
       {showPerformance && <Perform connectState={connectState} opacity={performanceOpacity} />}
+      <Ff7rbVisionOverlay status={ff7rbStatus} />
+      {showFf7rbAssist && (
+        <Ff7rbAssistPanel
+          connectState={connectState}
+          onClose={() => setShowFf7rbAssist(false)}
+          onStatusUpdate={handleFf7rbStatusUpdate}
+        />
+      )}
 
       <div
         ref={mouseTouchpadFallback.containerRef}

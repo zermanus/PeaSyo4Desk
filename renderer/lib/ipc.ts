@@ -74,6 +74,19 @@ export default {
     return false;
   },
 
+  sendFf7rbVisionSample(snapshot: any) {
+    if (window.PeaSyo === undefined) {
+      window.PeaSyo = this.websocketFallbackApi();
+    }
+
+    if (typeof window.PeaSyo.sendFf7rbVisionSample === "function") {
+      window.PeaSyo.sendFf7rbVisionSample(snapshot);
+      return true;
+    }
+
+    return false;
+  },
+
   sendStreamKeyboardCommand(command) {
     if (window.PeaSyo === undefined) {
       window.PeaSyo = this.websocketFallbackApi();
@@ -165,6 +178,9 @@ export default {
         return false;
       },
       sendStreamVideoFrameRendered() {
+        return false;
+      },
+      sendFf7rbVisionSample() {
         return false;
       },
       sendStreamKeyboardCommand() {

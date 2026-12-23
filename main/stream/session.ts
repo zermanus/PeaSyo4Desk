@@ -363,6 +363,43 @@ const nodeControllerState: NodeControllerStateSnapshot = {
   rightX: 0,
   rightY: 0,
 };
+type AutopilotControllerPayload = ControllerStatePayload & {
+  preserveTriggerButtons?: boolean;
+};
+type AutopilotHumanInputAction =
+  | "allow_human"
+  | "consume_keep_autopilot"
+  | "abort_autopilot";
+type StreamRawVideoFrame = {
+  data: Buffer;
+  width: number;
+  height: number;
+  format: string;
+  isHdr: boolean;
+  timestampMs: number;
+};
+const autopilotControllerState: NodeControllerStateSnapshot = {
+  buttons: 0,
+  l2State: 0,
+  r2State: 0,
+  leftX: 0,
+  leftY: 0,
+  rightX: 0,
+  rightY: 0,
+};
+let autopilotControllerActive = false;
+let autopilotPreserveTriggerButtons = false;
+let autopilotHumanInputHandler:
+  | ((humanState: NodeControllerStateSnapshot) => AutopilotHumanInputAction)
+  | null = null;
+let humanInputObserver:
+  | ((humanState: NodeControllerStateSnapshot) => void)
+  | null = null;
+let videoFrameObserver:
+  | ((frame: StreamRawVideoFrame) => void)
+  | null = null;
+let triggerEffectsObserver: ((event: any) => void) | null = null;
+let currentStreamHost = "";
 const lastSubmittedControllerState: ControllerStateSnapshot = {
   buttons: 0,
   l2State: 0,
@@ -1593,40 +1630,167 @@ const mergeAxisInput = (primary: number, secondary: number) => {
   return Math.abs(primary) >= Math.abs(secondary) ? primary : secondary;
 };
 
+const buildAutopilotEffectiveState = (): ControllerStateSnapshot => {
+  const merged: ControllerStateSnapshot = {
+    buttons: autopilotControllerState.buttons >>> 0,
+    l2State: autopilotControllerState.l2State,
+    r2State: autopilotControllerState.r2State,
+    leftX: autopilotControllerState.leftX,
+    leftY: autopilotControllerState.leftY,
+    rightX: autopilotControllerState.rightX,
+    rightY: autopilotControllerState.rightY,
+    touchIdNext: 0,
+    touches: [
+      { id: -1, x: 0, y: 0 },
+      { id: -1, x: 0, y: 0 },
+    ],
+  };
+
+  if (!autopilotPreserveTriggerButtons) {
+    if (merged.l2State > 0) {
+      merged.buttons |= ANALOG_BUTTONS.L2;
+    }
+    if (merged.r2State > 0) {
+      merged.buttons |= ANALOG_BUTTONS.R2;
+    }
+  }
+
+  return merged;
+};
+
 const buildEffectiveControllerState = (): ControllerStateSnapshot => {
+  let humanState: ControllerStateSnapshot;
   if (controllerKernel !== "node") {
-    return {
+    humanState = {
       ...frontendControllerState,
       touches: [
         { ...frontendControllerState.touches[0] },
         { ...frontendControllerState.touches[1] },
       ],
     };
+  } else {
+    humanState = {
+      buttons: (frontendControllerState.buttons | nodeControllerState.buttons) >>> 0,
+      l2State: Math.max(frontendControllerState.l2State, nodeControllerState.l2State),
+      r2State: Math.max(frontendControllerState.r2State, nodeControllerState.r2State),
+      leftX: mergeAxisInput(frontendControllerState.leftX, nodeControllerState.leftX),
+      leftY: mergeAxisInput(frontendControllerState.leftY, nodeControllerState.leftY),
+      rightX: mergeAxisInput(frontendControllerState.rightX, nodeControllerState.rightX),
+      rightY: mergeAxisInput(frontendControllerState.rightY, nodeControllerState.rightY),
+      touchIdNext: frontendControllerState.touchIdNext,
+      touches: [
+        { ...frontendControllerState.touches[0] },
+        { ...frontendControllerState.touches[1] },
+      ],
+    };
+
+    if (humanState.l2State > 0) {
+      humanState.buttons |= ANALOG_BUTTONS.L2;
+    }
+    if (humanState.r2State > 0) {
+      humanState.buttons |= ANALOG_BUTTONS.R2;
+    }
   }
 
-  const merged: ControllerStateSnapshot = {
-    buttons: (frontendControllerState.buttons | nodeControllerState.buttons) >>> 0,
-    l2State: Math.max(frontendControllerState.l2State, nodeControllerState.l2State),
-    r2State: Math.max(frontendControllerState.r2State, nodeControllerState.r2State),
-    leftX: mergeAxisInput(frontendControllerState.leftX, nodeControllerState.leftX),
-    leftY: mergeAxisInput(frontendControllerState.leftY, nodeControllerState.leftY),
-    rightX: mergeAxisInput(frontendControllerState.rightX, nodeControllerState.rightX),
-    rightY: mergeAxisInput(frontendControllerState.rightY, nodeControllerState.rightY),
-    touchIdNext: frontendControllerState.touchIdNext,
-    touches: [
-      { ...frontendControllerState.touches[0] },
-      { ...frontendControllerState.touches[1] },
-    ],
+  if (humanInputObserver) {
+    try {
+      humanInputObserver({
+        buttons: humanState.buttons,
+        l2State: humanState.l2State,
+        r2State: humanState.r2State,
+        leftX: humanState.leftX,
+        leftY: humanState.leftY,
+        rightX: humanState.rightX,
+        rightY: humanState.rightY,
+      });
+    } catch {
+      // ignore observer errors
+    }
+  }
+
+  if (autopilotControllerActive) {
+    if (autopilotHumanInputHandler) {
+      let action: AutopilotHumanInputAction = "abort_autopilot";
+      try {
+        action = autopilotHumanInputHandler({
+          buttons: humanState.buttons,
+          l2State: humanState.l2State,
+          r2State: humanState.r2State,
+          leftX: humanState.leftX,
+          leftY: humanState.leftY,
+          rightX: humanState.rightX,
+          rightY: humanState.rightY,
+        });
+      } catch {
+        action = "abort_autopilot";
+      }
+      if (action === "abort_autopilot") {
+        autopilotControllerActive = false;
+        autopilotPreserveTriggerButtons = false;
+        resetNodeControllerState(autopilotControllerState);
+        return humanState;
+      }
+      if (action === "allow_human") {
+        return humanState;
+      }
+      return buildAutopilotEffectiveState();
+    }
+
+    return buildAutopilotEffectiveState();
+  }
+
+  return humanState;
+};
+
+const setAutopilotControllerState = (state: AutopilotControllerPayload | null) => {
+  if (!state) {
+    autopilotControllerActive = false;
+    autopilotPreserveTriggerButtons = false;
+    resetNodeControllerState(autopilotControllerState);
+    applyEffectiveControllerState("autopilot:release");
+    return;
+  }
+
+  setNormalizedNodeControllerState(autopilotControllerState, state);
+  autopilotPreserveTriggerButtons = !!state.preserveTriggerButtons;
+  autopilotControllerActive = true;
+  applyEffectiveControllerState("autopilot:drive");
+};
+
+const setAutopilotHumanInputHandler = (
+  handler: ((humanState: NodeControllerStateSnapshot) => AutopilotHumanInputAction) | null
+) => {
+  autopilotHumanInputHandler = handler;
+};
+
+const setHumanInputObserver = (
+  observer: ((humanState: NodeControllerStateSnapshot) => void) | null
+) => {
+  humanInputObserver = observer;
+};
+
+const setVideoFrameObserver = (
+  observer: ((frame: StreamRawVideoFrame) => void) | null
+) => {
+  videoFrameObserver = observer;
+};
+
+const setTriggerEffectsObserver = (observer: ((event: any) => void) | null) => {
+  triggerEffectsObserver = observer;
+};
+
+const getCurrentStreamHost = () => {
+  return currentStreamHost;
+};
+
+const getVideoTransportInfo = () => {
+  return {
+    mode: "ffmpeg" as "ffmpeg" | "webcodec",
+    width: streamVideoConfig?.width || 0,
+    height: streamVideoConfig?.height || 0,
+    format: streamVideoConfig?.format || "",
+    isHdr: !!streamVideoConfig?.isHdr,
   };
-
-  if (merged.l2State > 0) {
-    merged.buttons |= ANALOG_BUTTONS.L2;
-  }
-  if (merged.r2State > 0) {
-    merged.buttons |= ANALOG_BUTTONS.R2;
-  }
-
-  return merged;
 };
 
 const pushControllerState = (reason: string, options?: { force?: boolean }) => {
@@ -2644,6 +2808,21 @@ const queueVideoBroadcastFrame = (frame: Buffer) => {
     return;
   }
 
+  if (videoFrameObserver && streamVideoConfig) {
+    try {
+      videoFrameObserver({
+        data: frame,
+        width: streamVideoConfig.width,
+        height: streamVideoConfig.height,
+        format: streamVideoConfig.format,
+        isHdr: streamVideoConfig.isHdr,
+        timestampMs: performance.now(),
+      });
+    } catch {
+      // ignore observer errors
+    }
+  }
+
   pendingVideoBroadcastFrame = frame;
   if (videoBroadcastFlushScheduled) {
     return;
@@ -3441,6 +3620,14 @@ const broadcastTriggerEffectsEvent = (event: any) => {
     payload.right = right;
   }
 
+  if (triggerEffectsObserver) {
+    try {
+      triggerEffectsObserver(payload);
+    } catch {
+      // ignore observer errors
+    }
+  }
+
   broadcastText({
     type: "session_event",
     name: "trigger_effects",
@@ -3509,6 +3696,10 @@ const cleanupSessionOnly = () => {
   resetControllerState(controllerState);
   resetControllerState(frontendControllerState);
   resetNodeControllerState(nodeControllerState);
+  resetNodeControllerState(autopilotControllerState);
+  autopilotControllerActive = false;
+  autopilotPreserveTriggerButtons = false;
+  currentStreamHost = "";
   resetControllerState(lastSubmittedControllerState);
   hasSubmittedControllerState = false;
   pendingDirectControllerState = null;
@@ -3555,6 +3746,7 @@ const buildSessionOptions = (args: StartStreamSessionArgs) => {
   if (!host) {
     throw new Error("streamHost is required.");
   }
+  currentStreamHost = host;
 
   const consoleInfo = args.consoleInfo || {};
   const registKey = (args.registKey || consoleInfo.rpRegistKey || consoleInfo.registKey || "").trim();
@@ -3998,6 +4190,13 @@ export const StreamSessionService = {
   stopSocketServer,
   startSession,
   setControllerStateDirect,
+  setAutopilotControllerState,
+  setAutopilotHumanInputHandler,
+  setHumanInputObserver,
+  setVideoFrameObserver,
+  setTriggerEffectsObserver,
+  getCurrentStreamHost,
+  getVideoTransportInfo,
   sendKeyboardCommand,
   setLoginPin,
   setMicrophoneEnabled,

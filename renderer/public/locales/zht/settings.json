@@ -144,8 +144,7 @@
   "Joystick edge compensation": "摇杆边缘补偿",
   "If your joystick's maximum value doesn't reach the expected level, you can set maximum value compensation": "如果你的摇杆最大值达不到预期，可以在此处设置最大值补偿",
   "Power on when streaming": "串流时开启主机电源",
-  "power_on_description":
-      "选择主机串流时是否开启，默认主机开启睡眠模式后串流时电源灯不会亮，开启此选项后主机会彻底开机，并可能唤醒显示器",
+  "power_on_description": "选择主机串流时是否开启，默认主机开启睡眠模式后串流时电源灯不会亮，开启此选项后主机会彻底开机，并可能唤醒显示器",
   "Gamepad_mix_title": "手把混合輸入",
   "Gamepad_mix_desc": "當你想多個手把混合輸入時，請開啟該選項",
   "Select gamepad": "指定手柄",
@@ -180,5 +179,10 @@
   "FSR started": "FSR 已启动",
   "FSR_desc": "啟用FSR(FidelityFX Super Resolution)實現超分辨率，可以在不增加帶寬的情況下提升畫面清晰度，但會增加CPU/GPU負載",
   "fsr_sharpness_title": "FSR銳度",
-  "fsr_sharpness_desc": "設置FSR銳度"
+  "fsr_sharpness_desc": "設置FSR銳度",
+  "rogAllyPresetTitle": "ROG Ally / 掌機優化預設",
+  "rogAllyPresetDesc": "一鍵套用適合 ROG Ally 初代（1080p 7吋螢幕/150% 縮放）的參數：預設全螢幕、H265 1080p@60fps 自動碼率、125Hz 省電輪詢、1.15x 觸控板尺寸。",
+  "rogAllyPresetApply": "一鍵套用預設",
+  "rogAllyPresetApplied": "已套用 ROG Ally 掌機優化預設",
+  "rogAllyPresetSummary": "全螢幕 · 1080p/60 H265 · 125Hz 輪詢(省電) · 觸控板 1.15x"
 }

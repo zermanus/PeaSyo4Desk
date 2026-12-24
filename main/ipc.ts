@@ -69,6 +69,10 @@ export default class Ipc {
             StreamSessionManager.setControllerStateDirect(state)
         })
 
+        ipcMain.on("stream-automation-state", (_event, state) => {
+            StreamSessionManager.setAutomationControllerState(state)
+        })
+
         ipcMain.on("stream-video-rendered", (_event, sampleId) => {
             StreamSessionManager.notifyVideoFrameRendered(sampleId)
         })

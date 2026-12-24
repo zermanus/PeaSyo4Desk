@@ -9,6 +9,7 @@ type ConsoleHostCardProps = {
   item: ConsoleCacheItem;
   index: number;
   onStartStream: (item: ConsoleCacheItem) => void;
+  onQuickLocalStream?: (item: ConsoleCacheItem) => void;
   onEditHost?: (item: ConsoleCacheItem, index: number) => void;
   cooldownRemainingSeconds?: number;
 };
@@ -74,6 +75,7 @@ function ConsoleHostCard({
   item,
   index,
   onStartStream,
+  onQuickLocalStream,
   onEditHost,
   cooldownRemainingSeconds = 0,
 }: ConsoleHostCardProps) {
@@ -86,6 +88,7 @@ function ConsoleHostCard({
   const registeredTimeText = formatRegisteredTime(item.registedTime);
   const { isPs5, isPs5Pro } = resolveConsoleVariant(item);
   const [waking, setWaking] = useState(false);
+  const [quickConnecting, setQuickConnecting] = useState(false);
   const isCoolingDown = cooldownRemainingSeconds > 0;
   const isLightTheme =
     theme === "xbox-light" || theme === "light" || resolvedTheme === "light";
@@ -179,16 +182,47 @@ function ConsoleHostCard({
         </div>
       </CardBody>
       <Divider />
-      <CardFooter>
-        <Button
-          color="primary"
-          size="sm"
-          className="w-full"
-          onPress={() => onStartStream(item)}
-          isDisabled={isCoolingDown}
-        >
-          {t("Start stream")}
-        </Button>
+      <CardFooter className="gap-2">
+        {onQuickLocalStream && item.host ? (
+          <>
+            <Button
+              color="primary"
+              size="md"
+              className="min-h-[42px] flex-1 font-medium"
+              isLoading={quickConnecting}
+              isDisabled={isCoolingDown}
+              onPress={async () => {
+                setQuickConnecting(true);
+                try {
+                  await Promise.resolve(onQuickLocalStream(item));
+                } finally {
+                  setQuickConnecting(false);
+                }
+              }}
+            >
+              {t("Quick local stream", { defaultValue: "快速局域网串流" })}
+            </Button>
+            <Button
+              variant="flat"
+              size="md"
+              className="min-h-[42px] shrink-0"
+              onPress={() => onStartStream(item)}
+              isDisabled={isCoolingDown || quickConnecting}
+            >
+              {t("More options", { defaultValue: "更多" })}
+            </Button>
+          </>
+        ) : (
+          <Button
+            color="primary"
+            size="md"
+            className="min-h-[42px] w-full"
+            onPress={() => onStartStream(item)}
+            isDisabled={isCoolingDown}
+          >
+            {t("Start stream")}
+          </Button>
+        )}
       </CardFooter>
       {isCoolingDown ? (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-background/80 backdrop-blur-sm">

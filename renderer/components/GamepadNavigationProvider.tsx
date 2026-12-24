@@ -3,7 +3,7 @@ import { ReactNode, useEffect, useRef } from "react";
 import { FOCUS_ELEMS } from "../common/constans";
 
 type Direction = "up" | "down" | "left" | "right";
-type GamepadAction = Direction | "click";
+type GamepadAction = Direction | "click" | "back" | "prevTab" | "nextTab";
 
 type Candidate = {
   element: HTMLElement;
@@ -27,7 +27,9 @@ const EXTRA_FOCUS_ELEMS = [
 
 const FOCUSABLE_SELECTOR = `${FOCUS_ELEMS}, ${EXTRA_FOCUS_ELEMS}`;
 const OVERLAY_SELECTOR = '[role="dialog"], [role="menu"], [role="listbox"]';
-const DISABLED_PAGES = new Set(["stream", "webStream", "test", "nativeTest", "map"]);
+const STREAM_PAGES = new Set(["stream", "webStream"]);
+const DISABLED_PAGES = new Set(["test", "nativeTest", "map"]);
+const SETTINGS_SUBPAGES = new Set(["map", "nativeMap", "test", "nativeTest", "transfer"]);
 
 const INITIAL_REPEAT_DELAY_MS = 280;
 const REPEAT_INTERVAL_MS = 130;
@@ -202,9 +204,26 @@ const getAxisDirection = (axisValue: number, negative: Direction, positive: Dire
   return null;
 };
 
+const getVisibleOverlay = () => {
+  const overlays = Array.from(document.querySelectorAll(OVERLAY_SELECTOR))
+    .filter(isHTMLElement)
+    .filter(isVisible)
+    .filter((overlay) => getCandidates(overlay).length > 0);
+  return overlays[overlays.length - 1] || null;
+};
+
 const getAction = (gamepad: Gamepad, lastAxisAction: Direction | null): GamepadAction | null => {
   if (gamepad.buttons[0]?.pressed) {
     return "click";
+  }
+  if (gamepad.buttons[1]?.pressed) {
+    return "back";
+  }
+  if (gamepad.buttons[4]?.pressed && !gamepad.buttons[5]?.pressed) {
+    return "prevTab";
+  }
+  if (gamepad.buttons[5]?.pressed && !gamepad.buttons[4]?.pressed) {
+    return "nextTab";
   }
   if (gamepad.buttons[12]?.pressed) {
     return "up";
@@ -237,6 +256,46 @@ const getPageName = (pathname: string) => {
   return parts[parts.length - 1] || "";
 };
 
+const cycleTabs = (scope: ParentNode, step: -1 | 1) => {
+  const tabs = Array.from(scope.querySelectorAll('[role="tab"]'))
+    .filter(isHTMLElement)
+    .filter(isFocusable);
+  if (tabs.length < 2) {
+    return;
+  }
+  const activeIndex = tabs.findIndex(
+    (tab) => tab.getAttribute("aria-selected") === "true" || tab === document.activeElement
+  );
+  const start = activeIndex >= 0 ? activeIndex : 0;
+  const nextIndex = (start + step + tabs.length) % tabs.length;
+  const nextTab = tabs[nextIndex];
+  focusElement(nextTab);
+  nextTab.click();
+};
+
+const triggerBackAction = (router: ReturnType<typeof useRouter>, pageName: string) => {
+  const overlay = getVisibleOverlay();
+  if (overlay) {
+    const closeBtn = overlay.querySelector(
+      'button[aria-label="Close"], button[aria-label="close"]'
+    );
+    if (closeBtn instanceof HTMLElement && isFocusable(closeBtn)) {
+      closeBtn.click();
+      return;
+    }
+    overlay.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    return;
+  }
+
+  if (SETTINGS_SUBPAGES.has(pageName)) {
+    const localeParam = Array.isArray(router.query.locale)
+      ? router.query.locale[0]
+      : router.query.locale || "en";
+    void router.push(`/${localeParam}/settings`);
+  }
+};
+
 export default function GamepadNavigationProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
   const heldActionRef = useRef<GamepadAction | null>(null);
@@ -245,6 +304,11 @@ export default function GamepadNavigationProvider({ children }: { children: Reac
   const rafRef = useRef<number | null>(null);
 
   useEffect(() => {
+    const pageName = getPageName(router.pathname);
+    const isStreamPage = STREAM_PAGES.has(pageName);
+    const isDisabledPage = DISABLED_PAGES.has(pageName);
+    let stopped = false;
+
     const clearInputState = () => {
       heldActionRef.current = null;
       lastAxisActionRef.current = null;
@@ -266,6 +330,16 @@ export default function GamepadNavigationProvider({ children }: { children: Reac
         ? document.activeElement
         : null;
 
+      if (action === "back") {
+        triggerBackAction(router, pageName);
+        return;
+      }
+
+      if (action === "prevTab" || action === "nextTab") {
+        cycleTabs(scope, action === "prevTab" ? -1 : 1);
+        return;
+      }
+
       if (action === "click") {
         const currentCandidate = activeElement
           ? candidates.find((candidate) => candidate.element === activeElement) ||
@@ -284,11 +358,21 @@ export default function GamepadNavigationProvider({ children }: { children: Reac
       }
     };
 
+    const stopLoop = () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+
     const update = () => {
-      const pageName = getPageName(router.pathname);
-      if (DISABLED_PAGES.has(pageName)) {
+      if (stopped) return;
+
+      // On stream/webStream, suspend the rAF loop completely when no overlay dialog is open
+      // so ROG Ally spends 0 CPU/GPU cycles on navigation polling during gameplay.
+      if (isStreamPage && !getVisibleOverlay()) {
         clearInputState();
-        rafRef.current = window.requestAnimationFrame(update);
+        rafRef.current = null;
         return;
       }
 
@@ -299,11 +383,20 @@ export default function GamepadNavigationProvider({ children }: { children: Reac
       if (!action) {
         clearInputState();
       } else if (action !== heldActionRef.current) {
+        // Require non-repeatable actions to release before firing again
+        const isOneShot =
+          action === "click" || action === "back" || action === "prevTab" || action === "nextTab";
         runAction(action);
         heldActionRef.current = action;
-        lastAxisActionRef.current = action === "click" ? null : action;
+        lastAxisActionRef.current = isOneShot ? null : action;
         nextRepeatAtRef.current = now + INITIAL_REPEAT_DELAY_MS;
-      } else if (action !== "click" && now >= nextRepeatAtRef.current) {
+      } else if (
+        action !== "click" &&
+        action !== "back" &&
+        action !== "prevTab" &&
+        action !== "nextTab" &&
+        now >= nextRepeatAtRef.current
+      ) {
         runAction(action);
         nextRepeatAtRef.current = now + REPEAT_INTERVAL_MS;
       }
@@ -311,17 +404,51 @@ export default function GamepadNavigationProvider({ children }: { children: Reac
       rafRef.current = window.requestAnimationFrame(update);
     };
 
-    rafRef.current = window.requestAnimationFrame(update);
+    const ensureLoopState = () => {
+      if (stopped || isDisabledPage) {
+        stopLoop();
+        return;
+      }
+      if (isStreamPage) {
+        if (getVisibleOverlay()) {
+          if (rafRef.current === null) {
+            rafRef.current = window.requestAnimationFrame(update);
+          }
+        } else {
+          clearInputState();
+          stopLoop();
+        }
+        return;
+      }
+      if (rafRef.current === null) {
+        rafRef.current = window.requestAnimationFrame(update);
+      }
+    };
+
+    let observer: MutationObserver | null = null;
+    if (isStreamPage) {
+      observer = new MutationObserver(() => {
+        ensureLoopState();
+      });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["role", "aria-hidden", "style", "class"],
+      });
+    }
+
+    ensureLoopState();
 
     return () => {
+      stopped = true;
+      observer?.disconnect();
       window.removeEventListener("mousedown", handlePointerInput, true);
       window.removeEventListener("touchstart", handlePointerInput, true);
       window.removeEventListener("keydown", handlePointerInput, true);
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-      }
+      stopLoop();
     };
-  }, [router.pathname]);
+  }, [router]);
 
   return <>{children}</>;
 }

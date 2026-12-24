@@ -61,6 +61,19 @@ export default {
     return false;
   },
 
+  sendStreamAutomationState(state) {
+    if (window.PeaSyo === undefined) {
+      window.PeaSyo = this.websocketFallbackApi();
+    }
+
+    if (typeof window.PeaSyo.sendStreamAutomationState === "function") {
+      window.PeaSyo.sendStreamAutomationState(state);
+      return true;
+    }
+
+    return false;
+  },
+
   sendStreamVideoFrameRendered(sampleId?: number) {
     if (window.PeaSyo === undefined) {
       window.PeaSyo = this.websocketFallbackApi();
@@ -162,6 +175,9 @@ export default {
         return null;
       },
       sendStreamControllerState() {
+        return false;
+      },
+      sendStreamAutomationState() {
         return false;
       },
       sendStreamVideoFrameRendered() {

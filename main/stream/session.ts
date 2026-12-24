@@ -363,6 +363,16 @@ const nodeControllerState: NodeControllerStateSnapshot = {
   rightX: 0,
   rightY: 0,
 };
+let automationControllerActive = false;
+const automationControllerState: NodeControllerStateSnapshot = {
+  buttons: 0,
+  l2State: 0,
+  r2State: 0,
+  leftX: 0,
+  leftY: 0,
+  rightX: 0,
+  rightY: 0,
+};
 const lastSubmittedControllerState: ControllerStateSnapshot = {
   buttons: 0,
   l2State: 0,
@@ -1594,6 +1604,30 @@ const mergeAxisInput = (primary: number, secondary: number) => {
 };
 
 const buildEffectiveControllerState = (): ControllerStateSnapshot => {
+  if (automationControllerActive) {
+    const autoState: ControllerStateSnapshot = {
+      buttons: automationControllerState.buttons >>> 0,
+      l2State: automationControllerState.l2State,
+      r2State: automationControllerState.r2State,
+      leftX: automationControllerState.leftX,
+      leftY: automationControllerState.leftY,
+      rightX: automationControllerState.rightX,
+      rightY: automationControllerState.rightY,
+      touchIdNext: 0,
+      touches: [
+        { id: -1, x: 0, y: 0 },
+        { id: -1, x: 0, y: 0 },
+      ],
+    };
+    if (autoState.l2State > 0) {
+      autoState.buttons |= ANALOG_BUTTONS.L2;
+    }
+    if (autoState.r2State > 0) {
+      autoState.buttons |= ANALOG_BUTTONS.R2;
+    }
+    return autoState;
+  }
+
   if (controllerKernel !== "node") {
     return {
       ...frontendControllerState,
@@ -2106,6 +2140,41 @@ const setControllerStateDirect = (state: ControllerStatePayload) => {
 
   directControllerStateFlushScheduled = true;
   setImmediate(flushPendingDirectControllerState);
+};
+
+const setAutomationControllerState = (
+  payload: {
+    active?: boolean;
+    buttons?: number;
+    l2State?: number;
+    r2State?: number;
+    leftX?: number;
+    leftY?: number;
+    rightX?: number;
+    rightY?: number;
+  } | null
+) => {
+  if (!payload || !payload.active) {
+    if (!automationControllerActive) {
+      return;
+    }
+    automationControllerActive = false;
+    resetNodeControllerState(automationControllerState);
+    applyEffectiveControllerState("ipc:automation-stop");
+    return;
+  }
+
+  automationControllerActive = true;
+  setNormalizedNodeControllerState(automationControllerState, {
+    buttons: payload.buttons ?? 0,
+    l2State: payload.l2State ?? 0,
+    r2State: payload.r2State ?? 0,
+    leftX: payload.leftX ?? 0,
+    leftY: payload.leftY ?? 0,
+    rightX: payload.rightX ?? 0,
+    rightY: payload.rightY ?? 0,
+  });
+  applyEffectiveControllerState("ipc:automation-state");
 };
 
 const sendKeyboardCommand = (command: any) => {
@@ -3509,6 +3578,8 @@ const cleanupSessionOnly = () => {
   resetControllerState(controllerState);
   resetControllerState(frontendControllerState);
   resetNodeControllerState(nodeControllerState);
+  automationControllerActive = false;
+  resetNodeControllerState(automationControllerState);
   resetControllerState(lastSubmittedControllerState);
   hasSubmittedControllerState = false;
   pendingDirectControllerState = null;
@@ -3998,6 +4069,7 @@ export const StreamSessionService = {
   stopSocketServer,
   startSession,
   setControllerStateDirect,
+  setAutomationControllerState,
   sendKeyboardCommand,
   setLoginPin,
   setMicrophoneEnabled,

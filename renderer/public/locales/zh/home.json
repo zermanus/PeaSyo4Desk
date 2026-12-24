@@ -105,5 +105,7 @@
   "Stream preview": "串流预览",
   "Restart stream server": "重启串流",
   "Preparing stream server...": "正在准备串流...",
-  "Retry": "重试"
+  "Retry": "重试",
+  "Quick local stream": "快速局域网串流",
+  "More options": "更多"
 }

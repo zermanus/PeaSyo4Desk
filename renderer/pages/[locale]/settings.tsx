@@ -876,6 +876,61 @@ function SettingsPage() {
     );
   };
 
+  const handleApplyRogAllyPreset = () => {
+    const nextSettings = {
+      ...settings,
+      fullscreen: true,
+      resolution: 1080,
+      fps: 60,
+      codec: "H265",
+      bitrate_mode: "auto",
+      bitrate: 27000,
+      polling_rate: 125,
+      stream_touchpad_scale: 1.15,
+      stream_touchpad_opacity: 0.55,
+      stream_performance_opacity: 0.7,
+    };
+    setSettings(nextSettings);
+    setDraft(createDraftFromSettings(nextSettings));
+    addToast({
+      title: t("rogAllyPresetApplied", { defaultValue: "已应用 ROG Ally 掌机优化预设" }),
+      description: t("rogAllyPresetSummary", {
+        defaultValue: "全屏 · 1080p/60 H265 · 125Hz 轮询(省电) · 触摸板 1.15x",
+      }),
+      color: "success",
+      timeout: 3000,
+    });
+  };
+
+  const renderHandheldPresetCard = () => {
+    return (
+      <div className="setting-item">
+        <Card>
+          <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <div className="setting-title text-foreground">
+                {t("rogAllyPresetTitle", { defaultValue: "ROG Ally / 掌机优化预设" })}
+              </div>
+              <div className="setting-description text-default-500">
+                {t("rogAllyPresetDesc", {
+                  defaultValue:
+                    "一键应用适合 ROG Ally 初代（1080p 7寸屏/150% 缩放）的参数：默认全屏、H265 1080p@60fps 自动码率、125Hz 省电轮询、1.15x 触摸板尺寸。",
+                })}
+              </div>
+            </div>
+            <Button
+              color="primary"
+              className="min-h-[42px] shrink-0 font-medium"
+              onPress={handleApplyRogAllyPreset}
+            >
+              {t("rogAllyPresetApply", { defaultValue: "一键应用预设" })}
+            </Button>
+          </CardBody>
+        </Card>
+      </div>
+    );
+  };
+
   return (
     <>
       <Nav current="settings" />
@@ -921,6 +976,7 @@ function SettingsPage() {
       <Layout>
         <Tabs aria-label="Options">
           <Tab key="Base" title={t("Base")}>
+            {renderHandheldPresetCard()}
             {renderAccountManagerCard()}
             {visibleBaseMetas.map((item) => (
               <SettingItem

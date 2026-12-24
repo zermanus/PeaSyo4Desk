@@ -69,6 +69,10 @@ export const Preload = {
         ipcRenderer.send("stream-control-state", state)
     },
 
+    sendStreamAutomationState(state){
+        ipcRenderer.send("stream-automation-state", state)
+    },
+
     sendStreamVideoFrameRendered(sampleId?: number){
         ipcRenderer.send("stream-video-rendered", sampleId)
     },

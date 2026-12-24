@@ -24,8 +24,9 @@ body {
 }
 
 .gamepad-navigation-active *:focus {
-  outline: 2px solid #FFB900 !important;
+  outline: 3px solid #FFB900 !important;
   outline-offset: 2px;
+  border-radius: 6px;
 }
 
 div#app_body {

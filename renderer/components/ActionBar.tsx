@@ -24,6 +24,7 @@ type TouchpadPosition = "top" | "center" | "bottom";
 type ActionBarProps = {
   type?: string;
   connectState?: string;
+  isOpen?: boolean;
   audioMuted?: boolean;
   microphoneEnabled?: boolean;
   brightnessLabel?: string;
@@ -33,6 +34,10 @@ type ActionBarProps = {
   touchpadScale?: number;
   touchpadOpacity?: number;
   performanceOpacity?: number;
+  gbfrAutoRunning?: boolean;
+  gbfrLoopCount?: number;
+  onOpenGbfrAuto?: () => void;
+  onToggleGbfrAuto?: () => void;
   onTogglePerformance?: () => void;
   onPressPs?: () => void;
   onLongPressPs?: () => void;
@@ -51,12 +56,16 @@ type ActionBarProps = {
 
 function ActionBar(props: ActionBarProps) {
   const { t } = useTranslation("stream");
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [internalDrawerOpen, setInternalDrawerOpen] = useState(false);
 
+  const isControlled = typeof props.isOpen === "boolean";
+  const drawerOpen = isControlled ? Boolean(props.isOpen) : internalDrawerOpen;
   const isConnected = props.connectState === CONNECTED;
 
   const setDrawerVisibility = (open: boolean) => {
-    setDrawerOpen(open);
+    if (!isControlled) {
+      setInternalDrawerOpen(open);
+    }
     props.onDrawerOpenChange?.(open);
   };
 
@@ -91,27 +100,92 @@ function ActionBar(props: ActionBarProps) {
 
   return (
     <div id="actionBar">
-      <Button
-        variant="bordered"
-        size="sm"
-        style={{ color: "#fff" }}
-        onPress={() => setDrawerVisibility(true)}
-      >
-        {t("Menu")}
-      </Button>
+      <div className="flex items-center gap-1.5">
+        {isConnected && props.onOpenGbfrAuto ? (
+          <Button
+            variant="bordered"
+            size="sm"
+            className={`min-h-[38px] px-3 font-medium ${
+              props.gbfrAutoRunning
+                ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200"
+                : "text-white"
+            }`}
+            onPress={props.onOpenGbfrAuto}
+          >
+            {props.gbfrAutoRunning ? (
+              <span className="mr-1.5 inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+            ) : null}
+            {props.gbfrAutoRunning && Number(props.gbfrLoopCount) > 0
+              ? `GBFR #${props.gbfrLoopCount}`
+              : "GBFR"}
+          </Button>
+        ) : null}
+        <Button
+          variant="bordered"
+          size="sm"
+          className="min-h-[38px] px-3"
+          style={{ color: "#fff" }}
+          onPress={() => setDrawerVisibility(true)}
+        >
+          {t("Menu")}
+        </Button>
+      </div>
 
-      <Drawer isOpen={drawerOpen} onOpenChange={setDrawerVisibility} placement="right" size="xs">
+      <Drawer
+        isOpen={drawerOpen}
+        onOpenChange={setDrawerVisibility}
+        placement="right"
+        size="sm"
+        classNames={{ base: "max-w-[320px]" }}
+      >
         <DrawerContent className="h-[100dvh] max-h-[100dvh] overflow-hidden text-sm">
           <>
             <DrawerBody className="h-full min-h-0 overflow-hidden p-0">
               <div className="flex h-full min-h-0 flex-col">
                 <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3">
                   <div className="flex flex-col gap-3 pb-3">
+                    {isConnected && (props.onOpenGbfrAuto || props.onToggleGbfrAuto) ? (
+                      <div className="flex flex-col gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-emerald-400">
+                          <span>{t("gbfrDrawerTitle", { defaultValue: "GBFR 自动挂机" })}</span>
+                          {props.gbfrAutoRunning ? (
+                            <span className="inline-flex items-center gap-1">
+                              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                              #{props.gbfrLoopCount ?? 0}
+                            </span>
+                          ) : null}
+                        </div>
+                        {props.onToggleGbfrAuto ? (
+                          <Button
+                            size="md"
+                            color={props.gbfrAutoRunning ? "danger" : "success"}
+                            variant="flat"
+                            className="min-h-[42px] justify-center font-medium"
+                            onPress={() => runAndClose(props.onToggleGbfrAuto)}
+                          >
+                            {props.gbfrAutoRunning
+                              ? t("gbfrStopAuto", { defaultValue: "停止自动战斗" })
+                              : t("gbfrQuickStart", { defaultValue: "一键启动 GBFR 挂机" })}
+                          </Button>
+                        ) : null}
+                        {props.onOpenGbfrAuto ? (
+                          <Button
+                            size="md"
+                            variant="flat"
+                            className="min-h-[42px] justify-center"
+                            onPress={() => runAndClose(props.onOpenGbfrAuto)}
+                          >
+                            {t("gbfrOpenPanel", { defaultValue: "打开 GBFR 挂机面板" })}
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     {isConnected && props.onTogglePerformance ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onTogglePerformance)}
                       >
                         {t("Toggle Performance")}
@@ -120,9 +194,9 @@ function ActionBar(props: ActionBarProps) {
 
                     {isConnected && props.onPressPs ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onPressPs)}
                       >
                         {t("Press PS Button")}
@@ -131,9 +205,9 @@ function ActionBar(props: ActionBarProps) {
 
                     {isConnected && props.type !== "cloud" && props.onLongPressPs ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onLongPressPs)}
                       >
                         {t("Long press PS Button")}
@@ -142,9 +216,9 @@ function ActionBar(props: ActionBarProps) {
 
                     {isConnected && props.onAudio ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onAudio)}
                       >
                         {props.audioMuted ? t("Open Audio") : t("Close Audio")}
@@ -153,9 +227,9 @@ function ActionBar(props: ActionBarProps) {
 
                     {isConnected && props.onMicrophone ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onMicrophone)}
                       >
                         {props.microphoneEnabled ? t("Close Microphone") : t("Open Microphone")}
@@ -164,9 +238,9 @@ function ActionBar(props: ActionBarProps) {
 
                     {isConnected && props.onAdjustBrightness ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onAdjustBrightness)}
                       >
                         {props.brightnessLabel || t("Brightness")}
@@ -175,16 +249,21 @@ function ActionBar(props: ActionBarProps) {
 
                     {isConnected && props.onAdjustFsr ? (
                       <Button
-                        size="sm"
+                        size="md"
                         variant="flat"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onAdjustFsr)}
                       >
                         {props.fsrLabel || t("FSR")}
                       </Button>
                     ) : null}
 
-                    <Button size="sm" variant="flat" className="justify-center" onPress={handleToggleFullscreen}>
+                    <Button
+                      size="md"
+                      variant="flat"
+                      className="min-h-[42px] justify-center"
+                      onPress={handleToggleFullscreen}
+                    >
                       {t("Toggle fullscreen")}
                     </Button>
 
@@ -286,14 +365,20 @@ function ActionBar(props: ActionBarProps) {
 
                     {props.onDisconnect ? (
                       <Button
-                        size="sm"
+                        size="md"
                         color="danger"
-                        className="justify-center"
+                        className="min-h-[42px] justify-center"
                         onPress={() => runAndClose(props.onDisconnect)}
                       >
                         {t("Disconnect")}
                       </Button>
                     ) : null}
+
+                    <div className="text-center text-[11px] text-default-400">
+                      {t("handheldShortcutHint", {
+                        defaultValue: "LB+RB+View 菜单 · LB+RB+Menu 挂机 · F1/F2",
+                      })}
+                    </div>
                   </div>
                 </div>
               </div>

@@ -105,5 +105,7 @@
   "Stream preview": "Stream preview",
   "Restart stream server": "Restart stream",
   "Preparing stream server...": "Preparing stream...",
-  "Retry": "Retry"
+  "Retry": "Retry",
+  "Quick local stream": "Quick Local Stream",
+  "More options": "More"
 }

@@ -62,6 +62,9 @@ export const StreamSessionManager = {
   setControllerStateDirect(state: any) {
     getActiveService().setControllerStateDirect(state);
   },
+  setAutomationControllerState(state: any) {
+    (getActiveService() as any).setAutomationControllerState(state);
+  },
   sendKeyboardCommand(command: any) {
     (getActiveService() as any).sendKeyboardCommand(command);
   },

@@ -3,7 +3,7 @@ import { app as ElectronApp, dialog, session, systemPreferences } from "electron
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import dgram from "node:dgram";
 import dns from "node:dns/promises";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -2417,6 +2417,80 @@ export default class IpcApp extends IpcBase {
 
   gotoBedAndStopStreamSession() {
     return StreamSessionManager.gotoBedAndStop(true);
+  }
+
+  private getGbfrTemplatesDir() {
+    return path.join(ElectronApp.getPath("userData"), "gbfr-templates");
+  }
+
+  private readonly gbfrAllowedTemplateKeys = new Set([
+    "flag_battle",
+    "flag_battleresult",
+    "flag_again",
+    "flag_exit",
+    "flag_continue",
+  ]);
+
+  async gbfrListCustomTemplates(): Promise<Record<string, string>> {
+    const dir = this.getGbfrTemplatesDir();
+    const result: Record<string, string> = {};
+    for (const key of this.gbfrAllowedTemplateKeys) {
+      try {
+        const buf = await readFile(path.join(dir, `${key}.png`));
+        if (buf && buf.length > 0) {
+          result[key] = `data:image/png;base64,${buf.toString("base64")}`;
+        }
+      } catch {
+        // Not overridden
+      }
+    }
+    return result;
+  }
+
+  async gbfrSaveCustomTemplate(data: { key?: unknown; dataUrl?: unknown }) {
+    const key = String(data?.key || "").trim();
+    if (!this.gbfrAllowedTemplateKeys.has(key)) {
+      throw new Error(`Invalid GBFR template key: ${key}`);
+    }
+    const rawDataUrl = String(data?.dataUrl || "").trim();
+    const prefix = "data:image/png;base64,";
+    if (!rawDataUrl.startsWith(prefix)) {
+      throw new Error("Template dataUrl must be a PNG base64 data URL.");
+    }
+    const base64 = rawDataUrl.slice(prefix.length);
+    const buffer = Buffer.from(base64, "base64");
+    if (buffer.length < 32) {
+      throw new Error("Template PNG buffer is empty or corrupted.");
+    }
+    const dir = this.getGbfrTemplatesDir();
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, `${key}.png`), buffer);
+    return { ok: true, key };
+  }
+
+  async gbfrResetCustomTemplate(data: { key?: unknown }) {
+    const key = String(data?.key || "").trim();
+    if (!this.gbfrAllowedTemplateKeys.has(key)) {
+      throw new Error(`Invalid GBFR template key: ${key}`);
+    }
+    try {
+      await unlink(path.join(this.getGbfrTemplatesDir(), `${key}.png`));
+    } catch {
+      // Ignore missing file
+    }
+    return { ok: true, key };
+  }
+
+  async gbfrResetAllCustomTemplates() {
+    const dir = this.getGbfrTemplatesDir();
+    for (const key of this.gbfrAllowedTemplateKeys) {
+      try {
+        await unlink(path.join(dir, `${key}.png`));
+      } catch {
+        // Ignore missing file
+      }
+    }
+    return { ok: true };
   }
 
   resetAutoConnect() {

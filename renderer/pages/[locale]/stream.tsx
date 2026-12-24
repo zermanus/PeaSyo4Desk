@@ -17,6 +17,17 @@ import Alert from "../../components/Alert";
 import Loading from "../../components/Loading";
 import Perform from "../../components/Perform";
 import BrightnessModal from "../../components/stream/BrightnessModal";
+import GbfrAutoHud from "../../components/stream/GbfrAutoHud";
+import GbfrAutoPanel from "../../components/stream/GbfrAutoPanel";
+import GbfrTemplateCaptureModal from "../../components/stream/GbfrTemplateCaptureModal";
+import {
+  downsample10BitYPlaneToLuma,
+  downsampleYPlaneToLuma,
+  imageDataToLuma,
+} from "../../lib/gbfr/matcher";
+import { useGbfrAuto } from "../../lib/gbfr/useGbfrAuto";
+import type { GbfrColorSnapshot, GbfrFrameLuma, GbfrTemplateKey } from "../../lib/gbfr/types";
+import { useStreamHandheldShortcuts } from "../../lib/useStreamHandheldShortcuts";
 import Touchpad, {
   type StreamTouchPoint as TouchPoint,
   type StreamTouchState,
@@ -633,6 +644,21 @@ function StreamPage() {
   const [showTouchpadOverlay, setShowTouchpadOverlay] = useState(false);
   const [showBrightnessModal, setShowBrightnessModal] = useState(false);
   const [showFsrModal, setShowFsrModal] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showGbfrPanel, setShowGbfrPanel] = useState(false);
+  const [gbfrCaptureKey, setGbfrCaptureKey] = useState<GbfrTemplateKey | null>(null);
+  const [gbfrCaptureSnapshot, setGbfrCaptureSnapshot] = useState<GbfrColorSnapshot | null>(null);
+  const gbfrPanelOpenRef = useRef(false);
+  const overlayBlockingInputRef = useRef(false);
+  const lastRawFrameBytesRef = useRef<Uint8Array | null>(null);
+  const lastRawFrameFormatRef = useRef<VideoFrameFormat>("NV12");
+  const lastRawFrameWidthRef = useRef(1280);
+  const lastRawFrameHeightRef = useRef(720);
+  const gbfrEcoThrottleRef = useRef(false);
+  const gbfrEcoLastDrawAtRef = useRef(0);
+  const gbfrRunningRef = useRef(false);
+  const ecoAudioPrevMutedRef = useRef<boolean | null>(null);
+  const gbfrOffscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showRemoteKeyboardModal, setShowRemoteKeyboardModal] = useState(false);
   const [remoteKeyboardText, setRemoteKeyboardText] = useState("");
   const [showLoginPinModal, setShowLoginPinModal] = useState(false);
@@ -785,12 +811,194 @@ function StreamPage() {
   const handleActionBarDrawerOpenChange = useCallback(
     (open: boolean) => {
       actionBarDrawerOpenRef.current = open;
+      setDrawerOpen(open);
       if (open) {
         markUserActivity();
       }
     },
     [markUserActivity]
   );
+
+  const captureGbfrLuma = useCallback((): GbfrFrameLuma | null => {
+    const raw = lastRawFrameBytesRef.current;
+    const w = lastRawFrameWidthRef.current;
+    const h = lastRawFrameHeightRef.current;
+    const fmt = lastRawFrameFormatRef.current;
+    if (raw && w > 0 && h > 0) {
+      if (fmt === "I010" || fmt === "P010") {
+        return downsample10BitYPlaneToLuma(raw, w, h, fmt === "P010", 640);
+      }
+      if (raw.byteLength >= w * h) {
+        return downsampleYPlaneToLuma(raw.subarray(0, w * h), w, h, 640);
+      }
+    }
+    const sourceCanvas = isHdrVideoFormat(fmt) ? hdrCanvasRef.current : canvasRef.current;
+    if (!sourceCanvas || sourceCanvas.width < 1 || sourceCanvas.height < 1) {
+      return null;
+    }
+    try {
+      let off = gbfrOffscreenCanvasRef.current;
+      if (!off) {
+        off = document.createElement("canvas");
+        gbfrOffscreenCanvasRef.current = off;
+      }
+      const targetW = Math.min(640, sourceCanvas.width);
+      const targetH = Math.max(1, Math.round((sourceCanvas.height * targetW) / sourceCanvas.width));
+      if (off.width !== targetW || off.height !== targetH) {
+        off.width = targetW;
+        off.height = targetH;
+      }
+      const ctx = off.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(sourceCanvas, 0, 0, targetW, targetH);
+      const imgData = ctx.getImageData(0, 0, targetW, targetH);
+      return imageDataToLuma(imgData.data, targetW, targetH, 640);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const captureGbfrColorSnapshot = useCallback((): GbfrColorSnapshot | null => {
+    const fmt = lastRawFrameFormatRef.current;
+    const sourceCanvas = isHdrVideoFormat(fmt) ? hdrCanvasRef.current : canvasRef.current;
+    const raw = lastRawFrameBytesRef.current;
+    const w = lastRawFrameWidthRef.current;
+    const h = lastRawFrameHeightRef.current;
+
+    try {
+      let off = gbfrOffscreenCanvasRef.current;
+      if (!off) {
+        off = document.createElement("canvas");
+        gbfrOffscreenCanvasRef.current = off;
+      }
+      // Prefer live canvas if readable, otherwise decode NV12/I420 YUV directly
+      if (sourceCanvas && sourceCanvas.width > 0 && sourceCanvas.height > 0 && !isHdrVideoFormat(fmt)) {
+        const snapW = Math.min(1280, sourceCanvas.width);
+        const snapH = Math.max(1, Math.round((sourceCanvas.height * snapW) / sourceCanvas.width));
+        off.width = snapW;
+        off.height = snapH;
+        const ctx = off.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(sourceCanvas, 0, 0, snapW, snapH);
+          return { width: snapW, height: snapH, dataUrl: off.toDataURL("image/png") };
+        }
+      }
+      if (raw && w > 0 && h > 0 && (fmt === "NV12" || fmt === "I420")) {
+        off.width = w;
+        off.height = h;
+        const ctx = off.getContext("2d");
+        if (!ctx) return null;
+        const imageData = ctx.createImageData(w, h);
+        const out = imageData.data;
+        const ySize = w * h;
+        const uvW = w >> 1;
+        const uvOffset = ySize;
+        const vOffset = ySize + uvW * (h >> 1);
+        for (let py = 0; py < h; py += 1) {
+          const yRow = py * w;
+          const uvRow = (py >> 1) * (fmt === "NV12" ? w : uvW);
+          for (let px = 0; px < w; px += 1) {
+            const yVal = raw[yRow + px];
+            let uVal: number;
+            let vVal: number;
+            if (fmt === "NV12") {
+              const idx = uvOffset + uvRow + (px & ~1);
+              uVal = raw[idx] - 128;
+              vVal = raw[idx + 1] - 128;
+            } else {
+              const idx = uvRow + (px >> 1);
+              uVal = raw[uvOffset + idx] - 128;
+              vVal = raw[vOffset + idx] - 128;
+            }
+            const o = (yRow + px) * 4;
+            out[o] = Math.max(0, Math.min(255, yVal + 1.402 * vVal));
+            out[o + 1] = Math.max(0, Math.min(255, yVal - 0.344136 * uVal - 0.714136 * vVal));
+            out[o + 2] = Math.max(0, Math.min(255, yVal + 1.772 * uVal));
+            out[o + 3] = 255;
+          }
+        }
+        ctx.putImageData(imageData, 0, 0);
+        return { width: w, height: h, dataUrl: off.toDataURL("image/png") };
+      }
+      if (sourceCanvas && sourceCanvas.width > 0 && sourceCanvas.height > 0) {
+        off.width = sourceCanvas.width;
+        off.height = sourceCanvas.height;
+        const ctx = off.getContext("2d");
+        if (!ctx) return null;
+        ctx.drawImage(sourceCanvas, 0, 0);
+        return { width: off.width, height: off.height, dataUrl: off.toDataURL("image/png") };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }, []);
+
+  const handleEcoAudioOverride = useCallback((shouldMute: boolean | null) => {
+    if (shouldMute === true) {
+      if (ecoAudioPrevMutedRef.current === null) {
+        ecoAudioPrevMutedRef.current = audioMutedRef.current;
+      }
+      setAudioMutedState(true);
+    } else if (ecoAudioPrevMutedRef.current !== null) {
+      setAudioMutedState(ecoAudioPrevMutedRef.current);
+      ecoAudioPrevMutedRef.current = null;
+    }
+  }, []);
+
+  const gbfrAuto = useGbfrAuto({
+    connected: connectState === "connected",
+    captureLuma: captureGbfrLuma,
+    captureColorSnapshot: captureGbfrColorSnapshot,
+    onEcoAudioOverride: handleEcoAudioOverride,
+    onNotify: (message, color = "default") => {
+      addToast({ title: message, color, timeout: 3000 });
+    },
+  });
+
+  useEffect(() => {
+    gbfrRunningRef.current = gbfrAuto.running;
+    gbfrEcoThrottleRef.current = gbfrAuto.running && gbfrAuto.ecoCurtainActive;
+    gbfrPanelOpenRef.current = showGbfrPanel;
+    overlayBlockingInputRef.current =
+      drawerOpen ||
+      showGbfrPanel ||
+      gbfrCaptureKey !== null ||
+      showBrightnessModal ||
+      showFsrModal;
+  }, [
+    gbfrAuto.running,
+    gbfrAuto.ecoCurtainActive,
+    drawerOpen,
+    showGbfrPanel,
+    gbfrCaptureKey,
+    showBrightnessModal,
+    showFsrModal,
+  ]);
+
+  const handleOpenGbfrCapture = useCallback(
+    (key: GbfrTemplateKey) => {
+      const snap = gbfrAuto.captureSnapshot();
+      setGbfrCaptureSnapshot(snap);
+      setGbfrCaptureKey(key);
+    },
+    [gbfrAuto]
+  );
+
+  const handheldShortcuts = useStreamHandheldShortcuts({
+    enabled: connectState === "connected" && !remoteKeyboardActiveRef.current && !showLoginPinModal,
+    onStartGbfrAuto: () => gbfrAuto.start(),
+    onStopGbfrAuto: () => gbfrAuto.stop(),
+    onToggleGbfrAuto: () => gbfrAuto.toggle(),
+    onToggleQuickMenu: () => {
+      const nextOpen = !actionBarDrawerOpenRef.current;
+      actionBarDrawerOpenRef.current = nextOpen;
+      setDrawerOpen(nextOpen);
+      if (nextOpen) {
+        markUserActivity();
+      }
+    },
+  });
 
   const updateTouchpadState = useCallback(
     (nextTouchState: StreamTouchState) => {
@@ -983,11 +1191,12 @@ function StreamPage() {
       const hasTouchpadInteraction = touchpadStateRef.current.touches.some(
         (touch) => touch.id >= 0
       );
-      const shouldKeepActionbarVisible = actionBarDrawerOpenRef.current;
+      const shouldKeepActionbarVisible = actionBarDrawerOpenRef.current || gbfrPanelOpenRef.current;
       const isActive = hasTouchpadInteraction || Date.now() - lastUserInputAtRef.current < 5000;
-      setShowActionbar(shouldKeepActionbarVisible || isActive);
-      setShowTouchpadOverlay(isActive);
-    }, 100);
+      const nextShowBar = shouldKeepActionbarVisible || isActive;
+      setShowActionbar((prev) => (prev === nextShowBar ? prev : nextShowBar));
+      setShowTouchpadOverlay((prev) => (prev === isActive ? prev : isActive));
+    }, 250);
 
     return () => {
       if (visibilityInterval) clearInterval(visibilityInterval);
@@ -2856,6 +3065,11 @@ function StreamPage() {
     const connectedGamepads = Array.from(gamepads).filter((gamepad): gamepad is Gamepad => {
       return !!gamepad && gamepad.connected;
     });
+    const shortcutHeld = handheldShortcuts.evaluateGamepadCombos(connectedGamepads);
+    if (shortcutHeld || overlayBlockingInputRef.current) {
+      validGamepadCountRef.current = connectedGamepads.length;
+      return mergedState;
+    }
     if (useWebGamepadKernel) {
       syncDualSenseHidGamepads(connectedGamepads);
     }
@@ -3094,47 +3308,63 @@ function StreamPage() {
     const frame = latestFrameRef.current;
     if (frame) {
       latestFrameRef.current = null;
-      try {
-        if (videoFormatRef.current === "I010") {
-          drawI010HdrFrame(frame);
-        } else if (videoFormatRef.current === "P010") {
-          drawP010HdrFrame(frame);
-        } else if (videoFormatRef.current === "NV12") {
-          const renderedWithGpu = drawNv12Gpu(frame);
-          if (!renderedWithGpu) {
-            drawNv12Cpu(frame);
-          }
-        } else {
-          const renderedWithGpu = drawI420Gpu(frame);
-          if (!renderedWithGpu) {
-            drawI420Cpu(frame);
-          }
-        }
+      lastRawFrameBytesRef.current = frame;
+      lastRawFrameFormatRef.current = videoFormatRef.current;
+      lastRawFrameWidthRef.current = widthRef.current;
+      lastRawFrameHeightRef.current = heightRef.current;
 
-        if (fsrEnabledRef.current) {
-          drawFsrFrame();
-        }
-        renderedFramesRef.current += 1;
+      const nowMs = performance.now();
+      const shouldThrottleEco =
+        gbfrEcoThrottleRef.current &&
+        videoReadyRef.current &&
+        nowMs - gbfrEcoLastDrawAtRef.current < 500;
 
-        if (!videoReadyRef.current) {
-          videoReadyRef.current = true;
-          setVideoReady(true);
-          showConnectedToastThenEnableAudio();
-        }
-
+      if (shouldThrottleEco) {
         ackRenderedNativeVideoFrame();
-      } catch (error) {
-        ackRenderedNativeVideoFrame();
-        openSessionAlert(
-          [
-            t("HdrRendererInitializationFailed"),
-            getErrorMessage(
-              error,
-              t("HdrRendererSwitchCodecHint")
-            ),
-          ].join("\n"),
-          t("HdrRendererErrorStatus")
-        );
+      } else {
+        gbfrEcoLastDrawAtRef.current = nowMs;
+        try {
+          if (videoFormatRef.current === "I010") {
+            drawI010HdrFrame(frame);
+          } else if (videoFormatRef.current === "P010") {
+            drawP010HdrFrame(frame);
+          } else if (videoFormatRef.current === "NV12") {
+            const renderedWithGpu = drawNv12Gpu(frame);
+            if (!renderedWithGpu) {
+              drawNv12Cpu(frame);
+            }
+          } else {
+            const renderedWithGpu = drawI420Gpu(frame);
+            if (!renderedWithGpu) {
+              drawI420Cpu(frame);
+            }
+          }
+
+          if (fsrEnabledRef.current) {
+            drawFsrFrame();
+          }
+          renderedFramesRef.current += 1;
+
+          if (!videoReadyRef.current) {
+            videoReadyRef.current = true;
+            setVideoReady(true);
+            showConnectedToastThenEnableAudio();
+          }
+
+          ackRenderedNativeVideoFrame();
+        } catch (error) {
+          ackRenderedNativeVideoFrame();
+          openSessionAlert(
+            [
+              t("HdrRendererInitializationFailed"),
+              getErrorMessage(
+                error,
+                t("HdrRendererSwitchCodecHint")
+              ),
+            ].join("\n"),
+            t("HdrRendererErrorStatus")
+          );
+        }
       }
     }
 
@@ -3593,7 +3823,9 @@ function StreamPage() {
 
       pollAndSendControllerStateRef.current();
 
-      const intervalMs = controllerPollingIntervalMsRef.current;
+      const intervalMs = gbfrRunningRef.current
+        ? Math.max(50, controllerPollingIntervalMsRef.current)
+        : controllerPollingIntervalMsRef.current;
       const now = performance.now();
       nextTickAt = Math.max(nextTickAt + intervalMs, now);
       const delayMs = Math.max(0, nextTickAt - now);
@@ -3877,8 +4109,13 @@ function StreamPage() {
           <ActionBar
             type="remoteplay"
             connectState={connectState}
+            isOpen={drawerOpen}
             audioMuted={audioMuted}
             microphoneEnabled={microphoneEnabled}
+            gbfrAutoRunning={gbfrAuto.running}
+            gbfrLoopCount={gbfrAuto.loopCount}
+            onOpenGbfrAuto={() => setShowGbfrPanel(true)}
+            onToggleGbfrAuto={() => gbfrAuto.toggle()}
             onAudio={audioAvailable ? toggleAudioMuted : undefined}
             onMicrophone={toggleMicrophone}
             onPressPs={handlePressPs}
@@ -3903,6 +4140,55 @@ function StreamPage() {
           />
         )
       }
+
+      <GbfrAutoHud
+        running={gbfrAuto.running}
+        currentPage={gbfrAuto.currentPage}
+        loopCount={gbfrAuto.loopCount}
+        maxRuns={gbfrAuto.config.maxRuns}
+        elapsedSec={gbfrAuto.elapsedSec}
+        runsPerHour={gbfrAuto.runsPerHour}
+        ecoCurtainActive={gbfrAuto.ecoCurtainActive}
+        logs={gbfrAuto.logs}
+        onToggleEcoCurtain={gbfrAuto.setEcoCurtain}
+        onOpenPanel={() => setShowGbfrPanel(true)}
+        onStop={() => gbfrAuto.stop()}
+      />
+
+      <GbfrAutoPanel
+        isOpen={showGbfrPanel}
+        onClose={() => setShowGbfrPanel(false)}
+        connected={connectState === "connected"}
+        running={gbfrAuto.running}
+        templatesReady={gbfrAuto.templatesReady}
+        currentPage={gbfrAuto.currentPage}
+        loopCount={gbfrAuto.loopCount}
+        elapsedSec={gbfrAuto.elapsedSec}
+        runsPerHour={gbfrAuto.runsPerHour}
+        config={gbfrAuto.config}
+        lastScores={gbfrAuto.lastScores}
+        logs={gbfrAuto.logs}
+        templateAssets={gbfrAuto.templateAssets}
+        onStart={gbfrAuto.start}
+        onStop={() => gbfrAuto.stop()}
+        onUpdateConfig={gbfrAuto.updateConfig}
+        onTestFrame={gbfrAuto.testCurrentFrame}
+        onClearLogs={gbfrAuto.clearLogs}
+        onCaptureTemplate={handleOpenGbfrCapture}
+        onResetTemplate={gbfrAuto.resetTemplate}
+        onResetAllTemplates={gbfrAuto.resetAllTemplates}
+      />
+
+      <GbfrTemplateCaptureModal
+        isOpen={gbfrCaptureKey !== null}
+        templateKey={gbfrCaptureKey}
+        snapshot={gbfrCaptureSnapshot}
+        onClose={() => {
+          setGbfrCaptureKey(null);
+          setGbfrCaptureSnapshot(null);
+        }}
+        onSave={gbfrAuto.saveCustomTemplate}
+      />
 
       {showPerformance && <Perform connectState={connectState} opacity={performanceOpacity} />}
 

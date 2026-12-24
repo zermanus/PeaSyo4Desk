@@ -63,23 +63,34 @@ export default (windowName: string, options: BrowserWindowConstructorOptions): B
     }
 
     const resetToDefaults = () => {
-        const bounds = screen.getPrimaryDisplay().bounds
-        return Object.assign({}, defaultSize, {
-            x: (bounds.width - defaultSize.width) / 2,
-            y: (bounds.height - defaultSize.height) / 2,
-        })
+        const workArea = screen.getPrimaryDisplay().workArea
+        const width = Math.min(defaultSize.width || workArea.width, workArea.width)
+        const height = Math.min(defaultSize.height || workArea.height, workArea.height)
+        return {
+            width,
+            height,
+            x: workArea.x + Math.max(0, Math.round((workArea.width - width) / 2)),
+            y: workArea.y + Math.max(0, Math.round((workArea.height - height) / 2)),
+        }
     }
 
     const ensureVisibleOnSomeDisplay = windowState => {
-        const visible = screen.getAllDisplays().some(display => {
+        const matchingDisplay = screen.getAllDisplays().find(display => {
             return windowWithinBounds(windowState, display.bounds)
         })
-        if (!visible) {
+        if (!matchingDisplay) {
             // Window is partially or fully not visible now.
-            // Reset it to safe defaults.
+            // Reset it to safe defaults clamped to primary display workArea.
             return resetToDefaults()
         }
-        return windowState
+        // Clamp window dimensions to workArea so 150% DPI handhelds (e.g. ROG Ally 1280x720)
+        // never overflow vertically off-screen.
+        const workArea = matchingDisplay.workArea
+        const width = Math.min(Number(windowState.width) || defaultSize.width || workArea.width, workArea.width)
+        const height = Math.min(Number(windowState.height) || defaultSize.height || workArea.height, workArea.height)
+        const x = Math.max(workArea.x, Math.min(Number(windowState.x) || workArea.x, workArea.x + workArea.width - width))
+        const y = Math.max(workArea.y, Math.min(Number(windowState.y) || workArea.y, workArea.y + workArea.height - height))
+        return { x, y, width, height }
     }
 
     const saveState = () => {

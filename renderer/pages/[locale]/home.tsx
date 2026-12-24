@@ -281,6 +281,63 @@ function Home() {
     router.push(`/${locale}/${streamRoute}`);
   };
 
+  const handleQuickLocalStream = async (item: ConsoleCacheItem) => {
+    const localHost = String(item.host || "").trim();
+    if (!localHost) {
+      handleStartStreamClick(item);
+      return;
+    }
+
+    const isPs5 = Boolean(
+      item.isPs5 ||
+        item.apName?.toUpperCase().includes("PS5") ||
+        item.hostType?.toUpperCase().includes("PS5")
+    );
+
+    try {
+      const preparedResult = (await Ipc.send("app", "prepareLocalStream", {
+        host: localHost,
+        hostId: item.hostId,
+        ps5: isPs5,
+        userCredential: item.userCredential,
+        consoleInfo: item,
+        wakeIfStandby: true,
+        discoveryTimeoutMs: 3000,
+        wakeRetryIntervalMs: 5000,
+        pollIntervalMs: 2000,
+        pollTimeoutMs: 25000,
+        readyConfirmDelayMs: 5000,
+      })) as any;
+
+      const nextConsoleInfo: ConsoleCacheItem = {
+        ...item,
+        host: String(preparedResult?.host || localHost).trim() || localHost,
+        hostId: String(preparedResult?.hostId || item.hostId || "").trim() || undefined,
+        hostType: String(preparedResult?.hostType || item.hostType || "").trim() || undefined,
+        target:
+          typeof preparedResult?.target === "number" ? preparedResult.target : item.target,
+        stateName: String(preparedResult?.stateName || item.stateName || "").trim() || undefined,
+        isPs5,
+      };
+      handleConsoleUpdated(nextConsoleInfo);
+      handleStartPrepared({
+        consoleInfo: nextConsoleInfo,
+        streamHost: nextConsoleInfo.host || localHost,
+        isRemote: false,
+        autoRemote: false,
+        wakeBeforeConnect: Number(preparedResult?.wakeAttempts || 0) > 0,
+      });
+    } catch {
+      handleStartPrepared({
+        consoleInfo: item,
+        streamHost: localHost,
+        isRemote: false,
+        autoRemote: false,
+        wakeBeforeConnect: true,
+      });
+    }
+  };
+
   return (
     <>
       <Nav current="home" isLogined={isLogined} />
@@ -297,6 +354,7 @@ function Home() {
                   index={index}
                   cooldownRemainingSeconds={getStreamDisconnectCooldownRemainingSeconds(item, cooldownNow)}
                   onStartStream={handleStartStreamClick}
+                  onQuickLocalStream={handleQuickLocalStream}
                   onEditHost={handleEditHostClick}
                 />
               ))}

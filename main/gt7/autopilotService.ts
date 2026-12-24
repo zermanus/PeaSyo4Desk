@@ -42,9 +42,10 @@ const TRACE_LOG_INTERVAL_MS = 100;
 const OFFTRACK_SUSTAIN_MS = 600;
 const STUCK_SUSTAIN_MS = 3500;
 const RETRY_SETTLE_DELAY_MS = 1800;
-const RESET_WATCHDOG_MS = 8000;
+const RESET_WATCHDOG_MS = 12000;
 const COUNTDOWN_DIAG_WINDOW_MS = 5000;
 const COUNTDOWN_DIAG_INTERVAL_MS = 200;
+const THROTTLE_CUT_SUSTAIN_MS = 1200;
 
 export class Gt7AutopilotService {
   private static instance: Gt7AutopilotService | null = null;
@@ -88,12 +89,16 @@ export class Gt7AutopilotService {
   private lastCmdBrake = 0;
   private offTrackSinceMs: number | null = null;
   private stuckSinceMs: number | null = null;
+  private throttleCutSinceMs: number | null = null;
   private lastTraceLogAtMs = 0;
   private lastStatusPushAtMs = 0;
   private retryTimers: NodeJS.Timeout[] = [];
   private resetWatchdogTimer: NodeJS.Timeout | null = null;
   private resetRequestedAtMs = 0;
-  private resetSawTransition = false;
+  private resetSawLoading = false;
+  private prevResetPosX: number | null = null;
+  private prevResetPosZ: number | null = null;
+  private shiftNoEffectLogged = false;
   private countdownDiagUntilMs = 0;
   private lastCountdownDiagAtMs = 0;
   private statusInterval: NodeJS.Timeout | null = null;
@@ -162,6 +167,16 @@ export class Gt7AutopilotService {
       if (existsSync(this.configFilePath)) {
         const saved = JSON.parse(readFileSync(this.configFilePath, "utf8"));
         this.config = { ...DEFAULT_AUTOPILOT_CONFIG, ...saved };
+        if (!saved.configVersion || Number(saved.configVersion) < 2) {
+          this.config.configVersion = 2;
+          this.config.invertSteering = false;
+          this.config.shiftButtonLayout = "cross_square";
+          this.saveConfig();
+          this.logger.info("config", "Migrated config v1 -> v2 (fixed steering sign & default cross_square MT shift layout)", {
+            invertSteering: this.config.invertSteering,
+            shiftButtonLayout: this.config.shiftButtonLayout,
+          });
+        }
       }
     } catch {
       // use defaults
@@ -618,6 +633,8 @@ export class Gt7AutopilotService {
     this.lastCmdBrake = 0;
     this.offTrackSinceMs = null;
     this.stuckSinceMs = null;
+    this.throttleCutSinceMs = null;
+    this.shiftNoEffectLogged = false;
   }
 
   private handleTelemetryFrame(frame: Gt7TelemetryFrame) {
@@ -659,22 +676,43 @@ export class Gt7AutopilotService {
 
     if (this.phase === "waiting_reset") {
       this.logCountdownDiag(frame, distFromStart, "waiting_reset");
-      if (
-        frame.flags.loading ||
-        frame.flags.paused ||
-        now - this.resetRequestedAtMs >= 900
-      ) {
-        this.resetSawTransition = true;
+      const jumpDist =
+        this.prevResetPosX !== null && this.prevResetPosZ !== null
+          ? Math.hypot(
+              frame.posX - this.prevResetPosX,
+              frame.posZ - this.prevResetPosZ
+            )
+          : 0;
+      this.prevResetPosX = frame.posX;
+      this.prevResetPosZ = frame.posZ;
+
+      // IMPORTANT: Only mark resetSawLoading when GT7 actually enters loading,
+      // drops lapCount to 0, or teleports >30m — NOT merely when paused clears!
+      if (frame.flags.loading || frame.lapCount === 0 || jumpDist > 30) {
+        if (!this.resetSawLoading) {
+          this.resetSawLoading = true;
+          this.logger.info("auto-gold", "Observed actual GT7 track reload transition", {
+            loading: frame.flags.loading,
+            lapCount: frame.lapCount,
+            jumpDistM: Number(jumpDist.toFixed(1)),
+            flags: formatFlagsHex(frame.flags.raw),
+          });
+        }
       }
 
-      const returnedToStart =
-        this.resetSawTransition &&
-        frame.flags.inRace &&
-        !frame.flags.paused &&
-        !frame.flags.loading &&
-        distFromStart < 45;
+      const startPt = this.activeProfile.points[0];
+      const dxStart = frame.posX - startPt.x;
+      const dzStart = frame.posZ - startPt.z;
+      const sSigned = dxStart * startPt.tx + dzStart * startPt.tz;
+      const latStart = Math.abs(dxStart * startPt.tz - dzStart * startPt.tx);
 
-      if (returnedToStart) {
+      const activeOnTrack =
+        frame.flags.inRace && !frame.flags.paused && !frame.flags.loading;
+      const readyAtLine = this.activeProfile.isStandingStart
+        ? distFromStart < 25
+        : sSigned >= -4.0 && sSigned <= 25.0 && latStart < 12.0;
+
+      if (this.resetSawLoading && activeOnTrack && readyAtLine) {
         if (this.resetWatchdogTimer) {
           clearTimeout(this.resetWatchdogTimer);
           this.resetWatchdogTimer = null;
@@ -687,7 +725,10 @@ export class Gt7AutopilotService {
           "auto-gold",
           "Deterministic reset confirmed via telemetry — launching",
           {
+            isStandingStart: this.activeProfile.isStandingStart,
             distFromStartM: Number(distFromStart.toFixed(2)),
+            sSignedM: Number(sSigned.toFixed(2)),
+            latStartM: Number(latStart.toFixed(2)),
             flags: formatFlagsHex(frame.flags.raw),
             speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
           }
@@ -741,10 +782,18 @@ export class Gt7AutopilotService {
     if (debug.steeringSignWarning && !this.steeringSignWarning) {
       this.logger.warn(
         "diagnostics",
-        "Steering sign watchdog alert: commanded steer disagrees with measured yaw rate >72% of frames! Consider enabling Invert Steering."
+        "Steering sign watchdog alert: commanded stickX disagrees with measured yaw rate >72% of frames! Consider toggling Invert Steering."
       );
     }
     this.steeringSignWarning = debug.steeringSignWarning;
+
+    if (debug.shiftNoEffectWarning && !this.shiftNoEffectLogged) {
+      this.shiftNoEffectLogged = true;
+      this.logger.warn(
+        "diagnostics",
+        "MT shift pulse did not change gear 3 times in a row — verify shiftButtonLayout (cross_square vs r1_l1) or MT mode in GT7."
+      );
+    }
 
     if (!this.attemptTimerStarted && (frame.speedMps > 0.6 || debug.s > 2.0)) {
       this.attemptTimerStarted = true;
@@ -776,12 +825,23 @@ export class Gt7AutopilotService {
         ey: Number(debug.lateralErrorM.toFixed(2)),
         ep: Number(this.lastHeadingErrorDeg.toFixed(1)),
         curv: Number(debug.curvature.toFixed(4)),
+        wRot:
+          debug.wheelRotation !== undefined
+            ? Number(debug.wheelRotation.toFixed(3))
+            : null,
+        wTgt:
+          debug.targetWheelRad !== undefined
+            ? Number(debug.targetWheelRad.toFixed(3))
+            : null,
+        yaw: Number(debug.yawRate.toFixed(3)),
         g: frame.currentGear,
         rpm: Math.round(frame.rpm),
         slipR: Number(frame.wheelSlipRear.toFixed(3)),
         st: Number(debug.steerCmd.toFixed(3)),
         r2: output.r2State,
         l2: output.l2State,
+        tRaw: frame.throttleRaw,
+        bRaw: frame.brakeRaw,
         sh: debug.shiftAction,
         f: formatFlagsHex(frame.flags.raw),
       });
@@ -851,6 +911,29 @@ export class Gt7AutopilotService {
       }
     } else {
       this.stuckSinceMs = null;
+    }
+
+    // Fail detection: GT7 cuts player throttle on license fail while keeping inRace=true
+    if (
+      this.maxProgressM > 20 &&
+      progressRatio < 0.92 &&
+      this.phase === "driving" &&
+      this.lastCmdThrottle > 0.75 &&
+      frame.throttleRaw < 15 &&
+      frame.brakeRaw < 15
+    ) {
+      if (this.throttleCutSinceMs === null) {
+        this.throttleCutSinceMs = now;
+      } else if (now - this.throttleCutSinceMs >= THROTTLE_CUT_SUSTAIN_MS) {
+        this.finalizeAttempt(
+          "FAILED_GAME_FLAG",
+          null,
+          `GT7 cut player throttle (likely off-track/license fail) at s=${debug.s.toFixed(1)}m`
+        );
+        return;
+      }
+    } else {
+      this.throttleCutSinceMs = null;
     }
 
     // Fail detection: game paused / left race mid-run
@@ -987,7 +1070,9 @@ export class Gt7AutopilotService {
       this.releaseController();
       this.resetRunMetrics();
       this.resetRequestedAtMs = performance.now();
-      this.resetSawTransition = false;
+      this.resetSawLoading = false;
+      this.prevResetPosX = this.lastFrame?.posX ?? null;
+      this.prevResetPosZ = this.lastFrame?.posZ ?? null;
       this.lastCountdownDiagAtMs = 0;
       this.phase = "waiting_reset";
       this.startResetWatchdog();
@@ -1010,33 +1095,47 @@ export class Gt7AutopilotService {
     if (strategy === "options_retry") {
       let cursorMs = settleDelayMs;
       const alreadyPaused = Boolean(frame?.flags.paused);
+
+      const continuePauseMenuRetry = (startMs: number) => {
+        let nextMs = startMs;
+        const rightCount = Math.max(
+          0,
+          Math.min(4, Math.round(Number(this.config.pauseRetryDpadRightCount ?? 1)))
+        );
+        for (let i = 0; i < rightCount; i += 1) {
+          nextMs += 280;
+          schedule(nextMs, () =>
+            pulseButton(`DPAD_RIGHT #${i + 1}`, GT7_BUTTONS.DPAD_RIGHT)
+          );
+        }
+        nextMs += 280;
+        schedule(nextMs, () => pulseButton("CROSS (confirm Retry)", GT7_BUTTONS.CROSS));
+        schedule(nextMs + 250, enterWaitingReset);
+      };
+
       if (!alreadyPaused) {
         schedule(cursorMs, () => pulseButton("OPTIONS (open pause menu)", GT7_BUTTONS.OPTIONS));
         cursorMs += 600;
         schedule(cursorMs, () => {
+          const pausedNow = Boolean(this.lastFrame?.flags.paused);
           this.logger.info("retry", "Post-OPTIONS pause state check", {
-            paused: this.lastFrame?.flags.paused ?? null,
+            paused: pausedNow,
             flagsHex: this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none",
           });
+          if (pausedNow) {
+            continuePauseMenuRetry(0);
+          } else {
+            this.logger.warn(
+              "retry",
+              "OPTIONS did not pause (likely already on GT7 FAILED/Result screen) — skipping DPAD_RIGHT and switching to finish_retry CROSS sequence"
+            );
+            this.sendRetrySequence("finish_retry", 800);
+          }
         });
       } else {
         this.logger.info("retry", "Already paused per telemetry — skipping OPTIONS pulse");
+        continuePauseMenuRetry(cursorMs);
       }
-
-      const rightCount = Math.max(
-        0,
-        Math.min(4, Math.round(Number(this.config.pauseRetryDpadRightCount ?? 1)))
-      );
-      for (let i = 0; i < rightCount; i += 1) {
-        cursorMs += 280;
-        schedule(cursorMs, () =>
-          pulseButton(`DPAD_RIGHT #${i + 1}`, GT7_BUTTONS.DPAD_RIGHT)
-        );
-      }
-
-      cursorMs += 280;
-      schedule(cursorMs, () => pulseButton("CROSS (confirm Retry)", GT7_BUTTONS.CROSS));
-      schedule(cursorMs + 250, enterWaitingReset);
       return;
     }
 

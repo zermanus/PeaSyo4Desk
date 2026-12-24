@@ -206,6 +206,7 @@ export interface OptimizerCheckpoint {
 }
 
 export interface AutopilotConfig {
+  configVersion: number;
   ps5Host: string;
   heartbeatMode: Gt7HeartbeatMode;
   goldTargetSec: number;
@@ -279,6 +280,7 @@ export interface AutopilotStatusSnapshot {
 }
 
 export const DEFAULT_AUTOPILOT_CONFIG: AutopilotConfig = {
+  configVersion: 2,
   ps5Host: "",
   heartbeatMode: "B",
   goldTargetSec: 30.0,
@@ -287,7 +289,7 @@ export const DEFAULT_AUTOPILOT_CONFIG: AutopilotConfig = {
   latencyCompMs: 45,
   invertSteering: false,
   autoShift: true,
-  shiftButtonLayout: "r1_l1",
+  shiftButtonLayout: "cross_square",
   autoRetry: true,
   startEntryMode: "paused_on_retry",
   pauseRetryDpadRightCount: 1,

@@ -22,6 +22,10 @@ import Touchpad, {
   type StreamTouchState,
 } from "../../components/stream/Touchpad";
 import FsrModal from "../../components/stream/FsrModal";
+import TranslationOverlay, {
+  createCanvasFrameCapturer,
+  type TranslationRoi,
+} from "../../components/stream/TranslationOverlay";
 import {
   DEFAULT_GAMEPAD_BUTTON_MAPPING,
   normalizeGamepadButtonMapping,
@@ -633,6 +637,13 @@ function StreamPage() {
   const [showTouchpadOverlay, setShowTouchpadOverlay] = useState(false);
   const [showBrightnessModal, setShowBrightnessModal] = useState(false);
   const [showFsrModal, setShowFsrModal] = useState(false);
+  const [translationEnabled, setTranslationEnabled] = useState(
+    Boolean(defaultSettings.translation_enabled)
+  );
+  const [translationEditingRoi, setTranslationEditingRoi] = useState(false);
+  const [fullscreenScanTrigger, setFullscreenScanTrigger] = useState(0);
+  const translationInitSyncedRef = useRef(false);
+  const pendingCaptureCallbackRef = useRef<(() => void) | null>(null);
   const [showRemoteKeyboardModal, setShowRemoteKeyboardModal] = useState(false);
   const [remoteKeyboardText, setRemoteKeyboardText] = useState("");
   const [showLoginPinModal, setShowLoginPinModal] = useState(false);
@@ -3114,6 +3125,11 @@ function StreamPage() {
         if (fsrEnabledRef.current) {
           drawFsrFrame();
         }
+        if (pendingCaptureCallbackRef.current) {
+          const cb = pendingCaptureCallbackRef.current;
+          pendingCaptureCallbackRef.current = null;
+          cb();
+        }
         renderedFramesRef.current += 1;
 
         if (!videoReadyRef.current) {
@@ -3657,6 +3673,19 @@ function StreamPage() {
       if (event.metaKey || event.ctrlKey || event.altKey) {
         return;
       }
+      if (event.key === "F9" || event.key === "F10") {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase() || "";
+        if (tag !== "input" && tag !== "textarea") {
+          event.preventDefault();
+          if (event.key === "F9") {
+            setTranslationEnabled((prev) => !prev);
+          } else {
+            setFullscreenScanTrigger((prev) => prev + 1);
+          }
+          return;
+        }
+      }
       handleKeyboardChange(event, true);
     };
 
@@ -3858,6 +3887,60 @@ function StreamPage() {
     setShowFsrModal(false);
   };
 
+  useEffect(() => {
+    if (!translationInitSyncedRef.current && settings && typeof settings.translation_enabled === "boolean") {
+      translationInitSyncedRef.current = true;
+      setTranslationEnabled(Boolean(settings.translation_enabled));
+    }
+  }, [settings]);
+
+  const getActiveTranslationCanvas = useCallback(() => {
+    if (shouldShowFsrCanvas && fsrCanvasRef.current) {
+      return fsrCanvasRef.current;
+    }
+    if (shouldShowHdrCanvas && hdrCanvasRef.current) {
+      return hdrCanvasRef.current;
+    }
+    return canvasRef.current;
+  }, [shouldShowFsrCanvas, shouldShowHdrCanvas]);
+
+  const captureTranslationFrame = useCallback(
+    (roi: TranslationRoi, maxWidth: number) => {
+      return new Promise<{ base64: string; fingerprint: Uint8Array } | null>((resolve) => {
+        let settled = false;
+        const runCapture = () => {
+          if (settled) return;
+          settled = true;
+          try {
+            resolve(createCanvasFrameCapturer(getActiveTranslationCanvas, roi, maxWidth));
+          } catch {
+            resolve(null);
+          }
+        };
+        pendingCaptureCallbackRef.current = runCapture;
+        window.setTimeout(() => {
+          if (!settled) {
+            if (pendingCaptureCallbackRef.current === runCapture) {
+              pendingCaptureCallbackRef.current = null;
+            }
+            runCapture();
+          }
+        }, 250);
+      });
+    },
+    [getActiveTranslationCanvas]
+  );
+
+  const handleSaveTranslationRoi = useCallback(
+    (roi: TranslationRoi) => {
+      setSettings({
+        ...settings,
+        translation_roi: roi,
+      });
+    },
+    [setSettings, settings]
+  );
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-black">
       {sessionAlert ? (
@@ -3899,6 +3982,11 @@ function StreamPage() {
             onTouchpadOpacityChange={handleTouchpadOpacityChange}
             performanceOpacity={performanceOpacity}
             onPerformanceOpacityChange={handlePerformanceOpacityChange}
+            translationEnabled={translationEnabled}
+            translationEditingRoi={translationEditingRoi}
+            onToggleTranslation={() => setTranslationEnabled((prev) => !prev)}
+            onFullscreenTranslateScan={() => setFullscreenScanTrigger((prev) => prev + 1)}
+            onToggleTranslationRoiEdit={() => setTranslationEditingRoi((prev) => !prev)}
             onDrawerOpenChange={handleActionBarDrawerOpenChange}
           />
         )
@@ -3946,6 +4034,16 @@ function StreamPage() {
       </div>
 
       <div className="pointer-events-none absolute inset-0 z-20">
+        <TranslationOverlay
+          enabled={translationEnabled}
+          connectState={connectState}
+          settings={settings}
+          captureFrame={captureTranslationFrame}
+          fullscreenScanTrigger={fullscreenScanTrigger}
+          editingRoi={translationEditingRoi}
+          onFinishEditRoi={() => setTranslationEditingRoi(false)}
+          onSaveRoi={handleSaveTranslationRoi}
+        />
         <Touchpad
           className={`absolute left-4 ${touchpadVerticalClass}`}
           isPs5={isPs5Console}

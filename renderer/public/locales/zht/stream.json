@@ -74,5 +74,14 @@
   "RTT": "RTT",
   "PL": "PL",
   "BT": "BT",
-  "DT": "DT"
+  "DT": "DT",
+  "Live translation": "即時翻譯",
+  "Subtitle translation": "字幕翻譯",
+  "Scan screen menu": "全螢幕掃譯選單",
+  "Adjust subtitle area": "調整字幕區",
+  "Done editing area": "完成調整",
+  "Reset subtitle area": "重置底部",
+  "Close scan overlay": "關閉掃譯 (F10)",
+  "Scanning screen...": "正在辨識螢幕...",
+  "No matched text found": "未匹配到詞庫文字"
 }

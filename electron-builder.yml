@@ -15,6 +15,9 @@ files:
 asarUnpack:
   - node_modules/peasyo-sdl-lib/**/*
   - peasyo-lib/**/*.node
+  - node_modules/onnxruntime-node/**/*
+  - node_modules/ppu-paddle-ocr/**/*
+  - node_modules/ppu-ocv/**/*
 extraResources:
   - from: resources/icon.ico
     to: icon.ico

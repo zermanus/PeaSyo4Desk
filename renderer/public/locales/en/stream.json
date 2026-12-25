@@ -74,5 +74,14 @@
   "RTT": "RTT",
   "PL": "PL",
   "BT": "BT",
-  "DT": "DT"
+  "DT": "DT",
+  "Live translation": "Live Translation",
+  "Subtitle translation": "Subtitle Translation",
+  "Scan screen menu": "Scan Screen Menu",
+  "Adjust subtitle area": "Adjust Subtitle Area",
+  "Done editing area": "Done Editing",
+  "Reset subtitle area": "Reset Bottom",
+  "Close scan overlay": "Close Scan (F10)",
+  "Scanning screen...": "Scanning screen...",
+  "No matched text found": "No dictionary match found"
 }

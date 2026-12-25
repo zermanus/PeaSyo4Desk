@@ -5,6 +5,7 @@ import Debug from "debug";
 import { createWindow } from "./helpers";
 import Ipc from "./ipc";
 import Authentication from "./authentication";
+import { translationService } from "./translation/translationService";
 import { defaultSettings } from '../renderer/context/userContext.defaults'
 
 
@@ -249,7 +250,10 @@ export default class Application {
         ? this._mainWindow.show()
         : this.openMainWindow();
     });
-    ElectronApp.on("before-quit", () => (this._isQuitting = true));
+    ElectronApp.on("before-quit", () => {
+      this._isQuitting = true;
+      void translationService.destroy();
+    });
   }
 
   configureDualSenseWebHidSession() {

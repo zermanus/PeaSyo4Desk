@@ -21,6 +21,7 @@ import PsnLoginModals from "../../components/PsnLoginModals";
 import Alert from "../../components/Alert";
 import ConfirmModal from "../../components/ConfirmModal";
 import FeedbackModal from "../../components/FeedbackModal";
+import TranslationSettingsTab from "../../components/TranslationSettingsTab";
 import Nav from "../../components/Nav";
 import updater from "../../lib/updater";
 import { useSettings } from "../../context/userContext";
@@ -937,6 +938,10 @@ function SettingsPage() {
 
           <Tab key="Remote" title={t("Remote streaming")}>
             {renderProfile("remote")}
+          </Tab>
+
+          <Tab key="Translation" title={t("Translation")}>
+            <TranslationSettingsTab />
           </Tab>
 
           <Tab key="Others" title={t("Others")}>

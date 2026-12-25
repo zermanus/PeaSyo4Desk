@@ -9,6 +9,9 @@ module.exports = {
         const optionalWsNativeDeps = {
             bufferutil: "commonjs bufferutil",
             "utf-8-validate": "commonjs utf-8-validate",
+            "onnxruntime-node": "commonjs onnxruntime-node",
+            "ppu-paddle-ocr": "commonjs ppu-paddle-ocr",
+            "ppu-ocv": "commonjs ppu-ocv",
         }
 
         if (Array.isArray(config.externals)) {

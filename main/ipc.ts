@@ -1,6 +1,7 @@
 import Application from './application'
 import IpcApp from './ipc/app'
 import IpcSettings from './ipc/settings'
+import IpcTranslation from './ipc/translation'
 import { StreamSessionManager } from './stream/serviceManager'
 
 import { ipcMain } from 'electron'
@@ -8,6 +9,7 @@ import { ipcMain } from 'electron'
 interface IpcChannels {
     app: IpcApp;
     settings: IpcSettings;
+    translation: IpcTranslation;
 }
 
 export default class Ipc {
@@ -30,6 +32,7 @@ export default class Ipc {
         this._channels = {
             app: new IpcApp(this._application),
             settings: new IpcSettings(this._application),
+            translation: new IpcTranslation(this._application),
         }
 
         for(const channel in this._channels){

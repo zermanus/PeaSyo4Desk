@@ -46,6 +46,11 @@ type ActionBarProps = {
   onTouchpadScaleChange?: (value: number | number[]) => void;
   onTouchpadOpacityChange?: (value: number | number[]) => void;
   onPerformanceOpacityChange?: (value: number | number[]) => void;
+  translationEnabled?: boolean;
+  translationEditingRoi?: boolean;
+  onToggleTranslation?: () => void;
+  onFullscreenTranslateScan?: () => void;
+  onToggleTranslationRoiEdit?: () => void;
   onDrawerOpenChange?: (open: boolean) => void;
 };
 
@@ -187,6 +192,47 @@ function ActionBar(props: ActionBarProps) {
                     <Button size="sm" variant="flat" className="justify-center" onPress={handleToggleFullscreen}>
                       {t("Toggle fullscreen")}
                     </Button>
+
+                    {isConnected && props.onToggleTranslation ? (
+                      <div className="rounded-lg border border-default-200 p-3">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-default-600">
+                            {t("Live translation")}
+                          </span>
+                          <Switch
+                            size="sm"
+                            isSelected={!!props.translationEnabled}
+                            onValueChange={() => props.onToggleTranslation?.()}
+                          >
+                            {t("Subtitle translation")}
+                          </Switch>
+                        </div>
+                        <div className="flex flex-col gap-2">
+                          {props.onFullscreenTranslateScan ? (
+                            <Button
+                              size="sm"
+                              variant="flat"
+                              className="justify-center"
+                              onPress={() => runAndClose(props.onFullscreenTranslateScan)}
+                            >
+                              {t("Scan screen menu")}
+                            </Button>
+                          ) : null}
+                          {props.onToggleTranslationRoiEdit ? (
+                            <Button
+                              size="sm"
+                              variant="flat"
+                              className="justify-center"
+                              onPress={() => runAndClose(props.onToggleTranslationRoiEdit)}
+                            >
+                              {props.translationEditingRoi
+                                ? t("Done editing area")
+                                : t("Adjust subtitle area")}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
 
                     {isConnected && props.onTouchpadPositionChange ? (
                       <div className="rounded-lg border border-default-200 p-3">

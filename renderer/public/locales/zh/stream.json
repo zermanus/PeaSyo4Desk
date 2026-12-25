@@ -74,5 +74,14 @@
   "RTT": "延迟",
   "PL": "丢包",
   "BT": "码率",
-  "DT": "解码"
+  "DT": "解码",
+  "Live translation": "实时翻译",
+  "Subtitle translation": "字幕翻译",
+  "Scan screen menu": "全屏扫译菜单",
+  "Adjust subtitle area": "调整字幕区",
+  "Done editing area": "完成调整",
+  "Reset subtitle area": "重置底部",
+  "Close scan overlay": "关闭扫译 (F10)",
+  "Scanning screen...": "正在识别屏幕...",
+  "No matched text found": "未匹配到词库文本"
 }

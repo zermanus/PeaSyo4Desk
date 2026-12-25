@@ -439,6 +439,38 @@ export const sampleAtS = (profile: TrackProfile, targetS: number): TrackPoint =>
   };
 };
 
+/**
+ * Detects the true finish-line arc length when a recorded demo includes
+ * post-finish AI coasting/braking tail (e.g. IB-3 coasting from 1450m to 1568m).
+ */
+export const detectEffectiveFinishS = (profile: TrackProfile): number => {
+  const pts = profile.points;
+  const totalLen = profile.totalLengthM;
+  if (!pts || pts.length < 30 || totalLen < 100) {
+    return totalLen;
+  }
+
+  const minAllowedS = totalLen * 0.78;
+  let idx = pts.length - 1;
+  while (idx > 1 && pts[idx].s >= minAllowedS) {
+    const pt = pts[idx];
+    const prev = pts[idx - 1];
+    if (pt.throttleRef < 0.08 && pt.vRef <= prev.vRef + 0.35) {
+      idx -= 1;
+    } else {
+      break;
+    }
+  }
+
+  const boundaryS = pts[idx].s;
+  const tailLen = totalLen - boundaryS;
+  if (tailLen >= 15 && pts[idx].throttleRef >= 0.2) {
+    return boundaryS;
+  }
+
+  return totalLen;
+};
+
 const searchNearestIndex = (
   pts: TrackPoint[],
   x: number,

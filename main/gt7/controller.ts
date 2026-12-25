@@ -1,4 +1,4 @@
-import { projectToTrack, sampleAtS } from "./trajectory";
+import { detectEffectiveFinishS, projectToTrack, sampleAtS } from "./trajectory";
 import { ResidualMlp, SEGMENT_LENGTH_M } from "./residualMlp";
 import type {
   AutopilotConfig,
@@ -112,6 +112,7 @@ export class Gt7HybridController {
 
   // Reusable feature vector to avoid GC churn at 60Hz
   private readonly features = new Float64Array(20);
+  private readonly effectiveFinishS: number;
 
   constructor(
     profile: TrackProfile,
@@ -123,6 +124,11 @@ export class Gt7HybridController {
     this.config = { ...config };
     this.segments = segments;
     this.mlp = mlp;
+    this.effectiveFinishS = detectEffectiveFinishS(profile);
+  }
+
+  getEffectiveFinishS(): number {
+    return this.effectiveFinishS;
   }
 
   updateConfig(config: AutopilotConfig) {
@@ -301,11 +307,10 @@ export class Gt7HybridController {
     const lookaheadCurv =
       0.20 * proj.curvature + 0.45 * p5.curvature + 0.35 * p12.curvature;
     const headingTerm = -2.45 * headingError;
-    const crossTrackTerm = -Math.atan2(
-      4.2 * effLateralError,
-      Math.max(frame.speedMps, 6.0)
-    );
-    const yawDampTerm = -0.35 * (frame.angVelY - proj.yawRateRef);
+    const crossTrackTerm =
+      -Math.atan2(5.2 * effLateralError, Math.max(frame.speedMps, 6.0)) -
+      clamp(0.18 * effLateralError, -0.65, 0.65);
+    const yawDampTerm = -0.42 * (frame.angVelY - proj.yawRateRef);
 
     // Mild high-speed DualSense steering boost (DualSense damps stick at high speed)
     const speedAuthority = 1.0 + clamp((frame.speedMps - 20) / 80, 0, 0.35);
@@ -314,12 +319,21 @@ export class Gt7HybridController {
     let steerDesired: number;
 
     if (this.profile.hasSteeringField && frame.wheelRotation !== undefined) {
+      // Anti-curb-cut guard: if car is already >1.0m to the INSIDE of the upcoming turn,
+      // attenuate demo steering feedforward so we don't keep cutting over the inside curb.
+      let guardedLeadSteer = pLead.steerRef;
+      if (effLateralError * pLead.steerRef > 0 && Math.abs(effLateralError) > 1.0) {
+        const insideExcess = Math.abs(effLateralError) - 1.0;
+        const insideScale = clamp(1.0 - insideExcess / 1.8, 0.15, 1.0);
+        guardedLeadSteer = pLead.steerRef * insideScale;
+      }
+
       // Closed-loop inner steering-wheel angle servo overcomes GT7 DualSense speed damping
       // without double-counting demo feedforward.
       const correction = headingTerm + crossTrackTerm + yawDampTerm;
-      targetWheelRad = pLead.steerRef + 1.15 * correction;
-      const wheelServoTerm = 1.65 * (targetWheelRad - frame.wheelRotation);
-      const ffSteer = clamp(pLead.steerRef / 1.5, -1, 1) * 0.55;
+      targetWheelRad = guardedLeadSteer + 1.25 * correction;
+      const wheelServoTerm = 2.15 * (targetWheelRad - frame.wheelRotation);
+      const ffSteer = clamp(guardedLeadSteer / 1.15, -1, 1) * 0.72;
       steerDesired =
         (ffSteer + 0.65 * correction + wheelServoTerm + deltaSteerMlp) *
         this.config.steeringGain;
@@ -357,8 +371,12 @@ export class Gt7HybridController {
     let vTarget = proj.vRef * effSpeedScale;
 
     for (let d = 5; d <= 110; d += 5) {
-      const sample = sampleAtS(this.profile, proj.s + d);
-      const sampleTrim = this.getTrimAtS(proj.s + d);
+      if (proj.s < this.effectiveFinishS && proj.s + d > this.effectiveFinishS) {
+        break;
+      }
+      const sampleS = Math.min(proj.s + d, this.effectiveFinishS);
+      const sample = sampleAtS(this.profile, sampleS);
+      const sampleTrim = this.getTrimAtS(sampleS);
       const sampleScale = clamp(
         this.config.speedScale + sampleTrim.speedScaleDelta,
         0.55,
@@ -389,7 +407,7 @@ export class Gt7HybridController {
     } else {
       const speedErr = vTarget - frame.speedMps;
       const demoPrior = pPedal.throttleRef - pPedal.brakeRef;
-      const rawPedal = 0.42 * speedErr + 0.82 * demoPrior + deltaPedalMlp;
+      const rawPedal = 0.48 * speedErr + 1.0 * demoPrior + deltaPedalMlp;
 
       if (rawPedal >= 0.02) {
         throttleCmd = clamp(rawPedal, 0, 1);
@@ -403,9 +421,18 @@ export class Gt7HybridController {
         brakeCmd = 0;
       }
 
+      if (
+        pPedal.throttleRef >= 0.92 &&
+        pPedal.brakeRef < 0.05 &&
+        speedErr >= -0.6
+      ) {
+        throttleCmd = 1.0;
+        brakeCmd = 0;
+      }
+
       if (pPedal.brakeRef > 0.2 && frame.speedMps >= vTarget - 0.8) {
         throttleCmd = 0;
-        brakeCmd = Math.max(brakeCmd, clamp(pPedal.brakeRef * 0.85, 0, 1));
+        brakeCmd = Math.max(brakeCmd, clamp(pPedal.brakeRef * 0.88, 0, 1));
       }
     }
 

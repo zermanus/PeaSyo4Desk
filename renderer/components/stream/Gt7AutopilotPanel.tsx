@@ -856,7 +856,7 @@ export default function Gt7AutopilotPanel(props: Gt7AutopilotPanelProps) {
                     label="MT Shift Buttons"
                     orientation="horizontal"
                     size="sm"
-                    value={status?.config.shiftButtonLayout || "r1_l1"}
+                    value={status?.config.shiftButtonLayout || "cross_square"}
                     onValueChange={(v) =>
                       handleUpdateConfig({
                         shiftButtonLayout: v as "r1_l1" | "cross_square",

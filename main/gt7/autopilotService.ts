@@ -42,10 +42,14 @@ const TRACE_LOG_INTERVAL_MS = 100;
 const OFFTRACK_SUSTAIN_MS = 600;
 const STUCK_SUSTAIN_MS = 3500;
 const RETRY_SETTLE_DELAY_MS = 1800;
-const RESET_WATCHDOG_MS = 12000;
+const RESET_WATCHDOG_MS = 22000;
 const COUNTDOWN_DIAG_WINDOW_MS = 5000;
 const COUNTDOWN_DIAG_INTERVAL_MS = 200;
-const THROTTLE_CUT_SUSTAIN_MS = 1200;
+const THROTTLE_CUT_NEUTRAL_MS = 150;
+const THROTTLE_CUT_SUSTAIN_MS = 450;
+const FINISH_CUT_SUSTAIN_MS = 180;
+const REACTIVE_RETRY_TICK_MS = 350;
+const REACTIVE_RETRY_MAX_PULSES = 8;
 
 export class Gt7AutopilotService {
   private static instance: Gt7AutopilotService | null = null;
@@ -90,9 +94,16 @@ export class Gt7AutopilotService {
   private offTrackSinceMs: number | null = null;
   private stuckSinceMs: number | null = null;
   private throttleCutSinceMs: number | null = null;
+  private finishCutSinceMs: number | null = null;
   private lastTraceLogAtMs = 0;
   private lastStatusPushAtMs = 0;
   private retryTimers: NodeJS.Timeout[] = [];
+  private reactiveRetryInterval: NodeJS.Timeout | null = null;
+  private reactiveRetryStartedAtMs = 0;
+  private reactiveRetryLastPulseAtMs = 0;
+  private reactiveRetryEnteredMenuAtMs: number | null = null;
+  private reactiveRetryPulseCount = 0;
+  private reactiveRetryOutcome: AttemptOutcome = "COMPLETED";
   private resetWatchdogTimer: NodeJS.Timeout | null = null;
   private resetRequestedAtMs = 0;
   private resetSawLoading = false;
@@ -167,14 +178,16 @@ export class Gt7AutopilotService {
       if (existsSync(this.configFilePath)) {
         const saved = JSON.parse(readFileSync(this.configFilePath, "utf8"));
         this.config = { ...DEFAULT_AUTOPILOT_CONFIG, ...saved };
-        if (!saved.configVersion || Number(saved.configVersion) < 2) {
-          this.config.configVersion = 2;
+        if (!saved.configVersion || Number(saved.configVersion) < 3) {
+          this.config.configVersion = 3;
           this.config.invertSteering = false;
           this.config.shiftButtonLayout = "cross_square";
+          this.config.tcsSlipThreshold = 0.09;
           this.saveConfig();
-          this.logger.info("config", "Migrated config v1 -> v2 (fixed steering sign & default cross_square MT shift layout)", {
+          this.logger.info("config", "Migrated config -> v3 (steering sign, cross_square MT, tcsSlipThreshold=0.09)", {
             invertSteering: this.config.invertSteering,
             shiftButtonLayout: this.config.shiftButtonLayout,
+            tcsSlipThreshold: this.config.tcsSlipThreshold,
           });
         }
       }
@@ -200,6 +213,10 @@ export class Gt7AutopilotService {
       clearTimeout(timer);
     }
     this.retryTimers = [];
+    if (this.reactiveRetryInterval) {
+      clearInterval(this.reactiveRetryInterval);
+      this.reactiveRetryInterval = null;
+    }
     if (this.resetWatchdogTimer) {
       clearTimeout(this.resetWatchdogTimer);
       this.resetWatchdogTimer = null;
@@ -423,10 +440,24 @@ export class Gt7AutopilotService {
     this.activeProfile = profile;
     const savedCheckpoint = loadOptimizerCheckpoint(this.modelsDir, profile.id);
     if (savedCheckpoint) {
-      this.optimizer = OnlineGoldOptimizer.fromCheckpoint(
-        savedCheckpoint,
-        profile.totalLengthM
-      );
+      const hasPoisonedV1 =
+        Array.isArray(savedCheckpoint.history) &&
+        savedCheckpoint.history.some((h) => h.maxAbsLateralErrorM > 15) &&
+        (savedCheckpoint.bestSegments?.[0]?.speedScaleDelta ?? 0) < 0;
+      if (hasPoisonedV1) {
+        this.optimizer = new OnlineGoldOptimizer(profile.id, profile.totalLengthM);
+        saveOptimizerCheckpoint(this.modelsDir, this.optimizer);
+        this.logger.warn(
+          "optimizer",
+          "Detected poisoned pre-v2 segment trims (maxAbsLateralErrorM > 15 & seg[0] slowdown) — auto-reset optimizer to clean baseline",
+          { profileId: profile.id }
+        );
+      } else {
+        this.optimizer = OnlineGoldOptimizer.fromCheckpoint(
+          savedCheckpoint,
+          profile.totalLengthM
+        );
+      }
     } else {
       this.optimizer = new OnlineGoldOptimizer(profile.id, profile.totalLengthM);
     }
@@ -634,6 +665,7 @@ export class Gt7AutopilotService {
     this.offTrackSinceMs = null;
     this.stuckSinceMs = null;
     this.throttleCutSinceMs = null;
+    this.finishCutSinceMs = null;
     this.shiftNoEffectLogged = false;
   }
 
@@ -686,9 +718,9 @@ export class Gt7AutopilotService {
       this.prevResetPosX = frame.posX;
       this.prevResetPosZ = frame.posZ;
 
-      // IMPORTANT: Only mark resetSawLoading when GT7 actually enters loading,
-      // drops lapCount to 0, or teleports >30m — NOT merely when paused clears!
-      if (frame.flags.loading || frame.lapCount === 0 || jumpDist > 30) {
+      // IMPORTANT: Only mark resetSawLoading when GT7 is actually inRace reloading
+      // (0x000D loading=true or inRace && lapCount===0), NEVER while inRace=false (replay/menu).
+      if (frame.flags.inRace && (frame.flags.loading || frame.lapCount === 0)) {
         if (!this.resetSawLoading) {
           this.resetSawLoading = true;
           this.logger.info("auto-gold", "Observed actual GT7 track reload transition", {
@@ -768,6 +800,33 @@ export class Gt7AutopilotService {
     // Run 60Hz hybrid controller
     const stepResult = this.controller.step(frame);
     const { output, debug } = stepResult;
+
+    const totalLen = this.activeProfile.totalLengthM;
+    const effFinishS = this.controller.getEffectiveFinishS();
+    const prevProgressRatio = totalLen > 0 ? this.maxProgressM / totalLen : 0;
+
+    // Detect GT7 pedal cut early so we neutralize leftX BEFORE the Fail Menu pops up
+    const midRunInputCut =
+      this.maxProgressM > 20 &&
+      prevProgressRatio < 0.85 &&
+      this.phase === "driving" &&
+      this.lastCmdThrottle > 0.6 &&
+      frame.throttleRaw < 15 &&
+      frame.brakeRaw < 15;
+
+    if (midRunInputCut) {
+      if (this.throttleCutSinceMs === null) {
+        this.throttleCutSinceMs = now;
+      }
+      if (now - this.throttleCutSinceMs >= THROTTLE_CUT_NEUTRAL_MS) {
+        output.leftX = 0;
+        output.r2State = 0;
+        output.l2State = 0;
+      }
+    } else {
+      this.throttleCutSinceMs = null;
+    }
+
     this.sendController(output);
 
     this.lastProgressM = debug.s;
@@ -795,10 +854,15 @@ export class Gt7AutopilotService {
       );
     }
 
-    if (!this.attemptTimerStarted && (frame.speedMps > 0.6 || debug.s > 2.0)) {
+    if (!this.attemptTimerStarted && debug.s >= 0.5) {
       this.attemptTimerStarted = true;
       this.attemptStartMs = now;
       this.phase = "driving";
+      this.logger.info("auto-gold", "Attempt timer started at s>=0.5m", {
+        s: Number(debug.s.toFixed(2)),
+        effFinishS: Number(effFinishS.toFixed(1)),
+        speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
+      });
     }
 
     if (debug.s > this.maxProgressM) {
@@ -847,18 +911,38 @@ export class Gt7AutopilotService {
       });
     }
 
-    const totalLen = this.activeProfile.totalLengthM;
     const progressRatio = totalLen > 0 ? this.maxProgressM / totalLen : 0;
+
+    // Exact finish-line cut detection (handles demos that keep recording post-finish coasting)
+    const finishPedalCut =
+      debug.s >= effFinishS - 18 &&
+      progressRatio >= 0.78 &&
+      ((this.lastCmdThrottle > 0.3 && frame.throttleRaw < 10) ||
+        (this.lastCmdBrake > 0.3 && frame.brakeRaw < 10));
+
+    let crossedFinishByCut = false;
+    let finishCutTimestampMs = now;
+    if (finishPedalCut) {
+      if (this.finishCutSinceMs === null) {
+        this.finishCutSinceMs = now;
+      }
+      if (now - this.finishCutSinceMs >= FINISH_CUT_SUSTAIN_MS) {
+        crossedFinishByCut = true;
+        finishCutTimestampMs = this.finishCutSinceMs;
+      }
+    } else {
+      this.finishCutSinceMs = null;
+    }
 
     // Finish detection
     const lapTimeUpdated =
       frame.lastLapTimeMs > 0 && frame.lastLapTimeMs !== this.prevLastLapTimeMs;
     const crossedFinish =
-      progressRatio >= 0.7 && debug.s >= totalLen - 12;
+      crossedFinishByCut || (progressRatio >= 0.7 && debug.s >= totalLen - 12);
 
     if (crossedFinish || (lapTimeUpdated && progressRatio >= 0.6)) {
       const elapsedSec = this.attemptTimerStarted
-        ? (now - this.attemptStartMs) / 1000
+        ? (finishCutTimestampMs - this.attemptStartMs) / 1000
         : null;
       const gt7LapSec =
         lapTimeUpdated && frame.lastLapTimeMs > 1000
@@ -872,6 +956,8 @@ export class Gt7AutopilotService {
         finalLapSec,
         gt7LapSec !== null
           ? "Lap completed (GT7 lap timer)"
+          : crossedFinishByCut
+          ? `Lap completed (finish pedal cut at s=${debug.s.toFixed(1)}m)`
           : "Lap completed (monotonic timer)"
       );
       return;
@@ -915,25 +1001,15 @@ export class Gt7AutopilotService {
 
     // Fail detection: GT7 cuts player throttle on license fail while keeping inRace=true
     if (
-      this.maxProgressM > 20 &&
-      progressRatio < 0.92 &&
-      this.phase === "driving" &&
-      this.lastCmdThrottle > 0.75 &&
-      frame.throttleRaw < 15 &&
-      frame.brakeRaw < 15
+      this.throttleCutSinceMs !== null &&
+      now - this.throttleCutSinceMs >= THROTTLE_CUT_SUSTAIN_MS
     ) {
-      if (this.throttleCutSinceMs === null) {
-        this.throttleCutSinceMs = now;
-      } else if (now - this.throttleCutSinceMs >= THROTTLE_CUT_SUSTAIN_MS) {
-        this.finalizeAttempt(
-          "FAILED_GAME_FLAG",
-          null,
-          `GT7 cut player throttle (likely off-track/license fail) at s=${debug.s.toFixed(1)}m`
-        );
-        return;
-      }
-    } else {
-      this.throttleCutSinceMs = null;
+      this.finalizeAttempt(
+        "FAILED_GAME_FLAG",
+        null,
+        `GT7 cut player throttle (likely off-track/license fail) at s=${debug.s.toFixed(1)}m`
+      );
+      return;
     }
 
     // Fail detection: game paused / left race mid-run
@@ -1127,9 +1203,9 @@ export class Gt7AutopilotService {
           } else {
             this.logger.warn(
               "retry",
-              "OPTIONS did not pause (likely already on GT7 FAILED/Result screen) — skipping DPAD_RIGHT and switching to finish_retry CROSS sequence"
+              "OPTIONS did not pause (likely already on GT7 FAILED/Result screen) — switching to reactive telemetry retry loop"
             );
-            this.sendRetrySequence("finish_retry", 800);
+            this.startReactiveRetryLoop("FAILED_GAME_FLAG");
           }
         });
       } else {
@@ -1160,27 +1236,185 @@ export class Gt7AutopilotService {
     schedule(cursorMs + 250, enterWaitingReset);
   }
 
+  private startReactiveRetryLoop(outcome: AttemptOutcome) {
+    this.clearRetryTimers();
+    this.phase = "retrying";
+    this.reactiveRetryOutcome = outcome;
+    this.reactiveRetryStartedAtMs = performance.now();
+    this.reactiveRetryLastPulseAtMs = 0;
+    this.reactiveRetryEnteredMenuAtMs = null;
+    this.reactiveRetryPulseCount = 0;
+    this.startResetWatchdog();
+
+    this.logger.info("retry", "Starting reactive telemetry-driven retry loop", {
+      outcome,
+      flagsHex: this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none",
+      maxPulses: REACTIVE_RETRY_MAX_PULSES,
+    });
+
+    const pulseMask = (label: string, mask: number, holdMs = 120) => {
+      this.reactiveRetryPulseCount += 1;
+      this.reactiveRetryLastPulseAtMs = performance.now();
+      this.logger.info(
+        "retry",
+        `[reactive #${this.reactiveRetryPulseCount}] Sending ${label}`,
+        {
+          flagsHex: this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none",
+          inRace: this.lastFrame?.flags.inRace ?? null,
+          loading: this.lastFrame?.flags.loading ?? null,
+        }
+      );
+      const down = neutralControllerOutput();
+      down.buttons = mask;
+      this.sendController(down);
+      const upTimer = setTimeout(() => {
+        if (this.mode !== "auto_gold") return;
+        this.sendController(neutralControllerOutput());
+      }, holdMs);
+      this.retryTimers.push(upTimer);
+    };
+
+    const pulseLeftThenCross = () => {
+      this.reactiveRetryPulseCount += 1;
+      this.reactiveRetryLastPulseAtMs = performance.now();
+      this.logger.info(
+        "retry",
+        `[reactive #${this.reactiveRetryPulseCount}] Sending DPAD_LEFT -> CROSS (guarantee Retry / skip NPC)`,
+        {
+          flagsHex: this.lastFrame ? formatFlagsHex(this.lastFrame.flags.raw) : "none",
+        }
+      );
+      const leftDown = neutralControllerOutput();
+      leftDown.buttons = GT7_BUTTONS.DPAD_LEFT;
+      this.sendController(leftDown);
+      const t1 = setTimeout(() => {
+        if (this.mode !== "auto_gold") return;
+        this.sendController(neutralControllerOutput());
+      }, 100);
+      const t2 = setTimeout(() => {
+        if (this.mode !== "auto_gold") return;
+        const crossDown = neutralControllerOutput();
+        crossDown.buttons = GT7_BUTTONS.CROSS;
+        this.sendController(crossDown);
+      }, 220);
+      const t3 = setTimeout(() => {
+        if (this.mode !== "auto_gold") return;
+        this.sendController(neutralControllerOutput());
+      }, 340);
+      this.retryTimers.push(t1, t2, t3);
+    };
+
+    const enterWaitingResetWithReloadSeen = () => {
+      if (this.reactiveRetryInterval) {
+        clearInterval(this.reactiveRetryInterval);
+        this.reactiveRetryInterval = null;
+      }
+      this.releaseController();
+      this.resetRunMetrics();
+      this.resetRequestedAtMs = performance.now();
+      this.resetSawLoading = true;
+      this.prevResetPosX = this.lastFrame?.posX ?? null;
+      this.prevResetPosZ = this.lastFrame?.posZ ?? null;
+      this.lastCountdownDiagAtMs = 0;
+      this.phase = "waiting_reset";
+      this.startResetWatchdog();
+      this.pushStatus(true);
+    };
+
+    this.reactiveRetryInterval = setInterval(() => {
+      if (this.mode !== "auto_gold" || this.phase !== "retrying") {
+        if (this.reactiveRetryInterval) {
+          clearInterval(this.reactiveRetryInterval);
+          this.reactiveRetryInterval = null;
+        }
+        return;
+      }
+
+      const frame = this.lastFrame;
+      if (!frame) return;
+      const now = performance.now();
+
+      // 1. Live GT7 reload transition (0x000D) -> stop pressing buttons immediately!
+      if (frame.flags.inRace && frame.flags.loading) {
+        this.logger.info(
+          "retry",
+          "Observed inRace+loading (0x000D) — entering waiting_reset",
+          { flagsHex: formatFlagsHex(frame.flags.raw) }
+        );
+        enterWaitingResetWithReloadSeen();
+        return;
+      }
+
+      if (this.reactiveRetryPulseCount >= REACTIVE_RETRY_MAX_PULSES) {
+        const msg = `Reactive retry reached max pulses (${REACTIVE_RETRY_MAX_PULSES}) without entering track reload (flags=${formatFlagsHex(frame.flags.raw)}). Stopping safely.`;
+        this.lastError = msg;
+        this.logger.error("watchdog", msg);
+        this.stopAutoGold("ABORTED_USER");
+        return;
+      }
+
+      const sinceStart = now - this.reactiveRetryStartedAtMs;
+      const sinceLastPulse =
+        this.reactiveRetryLastPulseAtMs > 0
+          ? now - this.reactiveRetryLastPulseAtMs
+          : Infinity;
+
+      // 2. Post-Race Replay OR Pre-Race Menu (0x0008: inRace=false, loading=false)
+      if (!frame.flags.inRace && !frame.flags.loading) {
+        if (this.reactiveRetryEnteredMenuAtMs === null) {
+          this.reactiveRetryEnteredMenuAtMs = now;
+        }
+        const inMenuMs = now - this.reactiveRetryEnteredMenuAtMs;
+        if (inMenuMs >= 1400 && sinceLastPulse >= 1700) {
+          pulseMask("CROSS (skip replay / click Start)", GT7_BUTTONS.CROSS);
+        }
+        return;
+      }
+      this.reactiveRetryEnteredMenuAtMs = null;
+
+      // 3. In-race overlay (0x0009: Finish Banner or Fail Menu with/without NPC)
+      if (frame.flags.inRace && !frame.flags.paused && !frame.flags.loading) {
+        if (this.reactiveRetryOutcome === "COMPLETED") {
+          if (sinceStart >= 2200 && sinceLastPulse >= 1600) {
+            pulseMask("CROSS (advance finish result)", GT7_BUTTONS.CROSS);
+          }
+        } else {
+          if (sinceStart >= 1400 && sinceLastPulse >= 1200) {
+            pulseLeftThenCross();
+          }
+        }
+      }
+    }, REACTIVE_RETRY_TICK_MS);
+  }
+
   private scheduleAutoRetry(outcome: AttemptOutcome) {
     this.clearRetryTimers();
     this.phase = "retrying";
 
-    const useOptionsRetry =
+    if (
       this.config.retryPreset === "options_retry" ||
       (this.config.retryPreset === "auto" &&
         (outcome === "FAILED_OFFTRACK" || outcome === "FAILED_STUCK") &&
-        Boolean(this.lastFrame?.flags.inRace && !this.lastFrame?.flags.paused));
-
-    this.logger.info("retry", "Scheduling auto-retry after attempt", {
-      preset: this.config.retryPreset,
-      strategy: useOptionsRetry ? "options_retry" : "finish_retry",
-      outcome,
-    });
-
-    if (useOptionsRetry) {
+        Boolean(this.lastFrame?.flags.inRace && !this.lastFrame?.flags.paused))
+    ) {
+      this.logger.info("retry", "Scheduling options_retry after attempt", {
+        preset: this.config.retryPreset,
+        outcome,
+      });
       this.sendRetrySequence("options_retry", 600);
-    } else {
-      this.sendRetrySequence("finish_retry", RETRY_SETTLE_DELAY_MS);
+      return;
     }
+
+    if (this.config.retryPreset === "cross_retry") {
+      this.logger.info("retry", "Scheduling legacy finish_retry after attempt", {
+        preset: this.config.retryPreset,
+        outcome,
+      });
+      this.sendRetrySequence("finish_retry", RETRY_SETTLE_DELAY_MS);
+      return;
+    }
+
+    this.startReactiveRetryLoop(outcome);
   }
 
   getStatus(): AutopilotStatusSnapshot {

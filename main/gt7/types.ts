@@ -280,7 +280,7 @@ export interface AutopilotStatusSnapshot {
 }
 
 export const DEFAULT_AUTOPILOT_CONFIG: AutopilotConfig = {
-  configVersion: 2,
+  configVersion: 3,
   ps5Host: "",
   heartbeatMode: "B",
   goldTargetSec: 30.0,
@@ -297,7 +297,7 @@ export const DEFAULT_AUTOPILOT_CONFIG: AutopilotConfig = {
   retryPreset: "auto",
   enableOptimizer: true,
   maxOffTrackM: 8.5,
-  tcsSlipThreshold: 0.12,
+  tcsSlipThreshold: 0.09,
   absSlipThreshold: 0.16,
 };
 

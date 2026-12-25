@@ -1,0 +1,9 @@
+[package]
+name = "balatro-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+balatro-core = { path = "../balatro-core" }
+serde.workspace = true

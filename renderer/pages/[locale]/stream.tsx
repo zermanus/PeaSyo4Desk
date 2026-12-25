@@ -22,6 +22,7 @@ import Touchpad, {
   type StreamTouchState,
 } from "../../components/stream/Touchpad";
 import FsrModal from "../../components/stream/FsrModal";
+import BalatroBotModal from "../../components/stream/BalatroBotModal";
 import {
   DEFAULT_GAMEPAD_BUTTON_MAPPING,
   normalizeGamepadButtonMapping,
@@ -633,6 +634,7 @@ function StreamPage() {
   const [showTouchpadOverlay, setShowTouchpadOverlay] = useState(false);
   const [showBrightnessModal, setShowBrightnessModal] = useState(false);
   const [showFsrModal, setShowFsrModal] = useState(false);
+  const [showBalatroModal, setShowBalatroModal] = useState(false);
   const [showRemoteKeyboardModal, setShowRemoteKeyboardModal] = useState(false);
   const [remoteKeyboardText, setRemoteKeyboardText] = useState("");
   const [showLoginPinModal, setShowLoginPinModal] = useState(false);
@@ -3891,6 +3893,7 @@ function StreamPage() {
             brightnessLabel={t("Brightness")}
             onAdjustFsr={isFsrEnabled ? () => setShowFsrModal(true) : undefined}
             fsrLabel={t("FSR")}
+            onOpenBalatroAuto={() => setShowBalatroModal(true)}
             touchpadPosition={touchpadVerticalPosition}
             onTouchpadPositionChange={handleTouchpadPositionChange}
             touchpadScale={touchpadScale}
@@ -3989,6 +3992,11 @@ function StreamPage() {
         onClose={() => setShowFsrModal(false)}
         onConfirm={handleFsrModalConfirm}
         onReset={() => setFsrSharpness(normalizeFsrSharpness(defaultSettings.fsr_sharpness))}
+      />
+
+      <BalatroBotModal
+        show={showBalatroModal}
+        onClose={() => setShowBalatroModal(false)}
       />
 
       <RemoteKeyboardModal

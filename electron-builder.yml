@@ -18,6 +18,8 @@ asarUnpack:
 extraResources:
   - from: resources/icon.ico
     to: icon.ico
+  - from: resources/balatro-sidecar
+    to: balatro-sidecar
   - from: node_modules/@ffmpeg-installer
     to: ffmpeg-installer
     filter:

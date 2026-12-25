@@ -1,5 +1,6 @@
 import Application from './application'
 import IpcApp from './ipc/app'
+import IpcBalatro from './ipc/balatro'
 import IpcSettings from './ipc/settings'
 import { StreamSessionManager } from './stream/serviceManager'
 
@@ -7,6 +8,7 @@ import { ipcMain } from 'electron'
 
 interface IpcChannels {
     app: IpcApp;
+    balatro: IpcBalatro;
     settings: IpcSettings;
 }
 
@@ -29,6 +31,7 @@ export default class Ipc {
 
         this._channels = {
             app: new IpcApp(this._application),
+            balatro: new IpcBalatro(this._application),
             settings: new IpcSettings(this._application),
         }
 

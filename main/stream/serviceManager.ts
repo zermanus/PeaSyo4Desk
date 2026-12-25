@@ -11,6 +11,7 @@ const services: Record<StreamSessionMode, SessionService> = {
 };
 
 let activeMode: StreamSessionMode = "ffmpeg";
+let savedAutopilotHumanOverrideHandler: (() => void) | null = null;
 
 const resolveMode = (data: any): StreamSessionMode => {
   if (process.platform === "linux") {
@@ -38,8 +39,12 @@ export const StreamSessionManager = {
   async startSession(data: any) {
     const nextMode = resolveMode(data);
     if (nextMode !== activeMode) {
+      services[activeMode].setAutopilotHumanOverrideHandler(null);
       await services[activeMode].stopSession(false).catch(() => undefined);
       activeMode = nextMode;
+      services[activeMode].setAutopilotHumanOverrideHandler(
+        savedAutopilotHumanOverrideHandler
+      );
     }
 
     return services[activeMode].startSession(data);
@@ -61,6 +66,25 @@ export const StreamSessionManager = {
   },
   setControllerStateDirect(state: any) {
     getActiveService().setControllerStateDirect(state);
+  },
+  getActiveMode(): StreamSessionMode {
+    return activeMode;
+  },
+  isSessionActive(): boolean {
+    return getActiveService().getActiveStreamRunning();
+  },
+  setAutopilotControllerState(state: any) {
+    getActiveService().setAutopilotControllerState(state);
+  },
+  setAutopilotHumanOverrideHandler(handler: (() => void) | null) {
+    savedAutopilotHumanOverrideHandler = handler;
+    services[activeMode].setAutopilotHumanOverrideHandler(handler);
+  },
+  setVideoFrameCaptureEnabled(enabled: boolean) {
+    getActiveService().setVideoFrameCaptureEnabled(enabled);
+  },
+  captureLatestVideoFrame() {
+    return getActiveService().captureLatestVideoFrame();
   },
   sendKeyboardCommand(command: any) {
     (getActiveService() as any).sendKeyboardCommand(command);

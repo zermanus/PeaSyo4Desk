@@ -274,6 +274,18 @@ let pendingVideoSampleBytes = 0;
 const pendingChunks: Buffer[] = [];
 let pendingBytes = 0;
 let pendingVideoBroadcastFrame: Buffer | null = null;
+type DecodedVideoFrameSnapshot = {
+  data: Buffer;
+  width: number;
+  height: number;
+  format: StreamPixelFormat;
+  isHdr: boolean;
+  capturedAtMs: number;
+  frameSeq: number;
+};
+let videoFrameCaptureEnabled = false;
+let latestDecodedVideoFrame: DecodedVideoFrameSnapshot | null = null;
+let latestDecodedVideoFrameSeq = 0;
 let videoBroadcastFlushScheduled = false;
 let nativeVideoFramesInFlight = 0;
 let nativeVideoFrameInFlightAtMs = 0;
@@ -363,6 +375,17 @@ const nodeControllerState: NodeControllerStateSnapshot = {
   rightX: 0,
   rightY: 0,
 };
+const autopilotControllerState: NodeControllerStateSnapshot = {
+  buttons: 0,
+  l2State: 0,
+  r2State: 0,
+  leftX: 0,
+  leftY: 0,
+  rightX: 0,
+  rightY: 0,
+};
+let autopilotControllerActive = false;
+let autopilotHumanOverrideHandler: (() => void) | null = null;
 const lastSubmittedControllerState: ControllerStateSnapshot = {
   buttons: 0,
   l2State: 0,
@@ -1593,7 +1616,78 @@ const mergeAxisInput = (primary: number, secondary: number) => {
   return Math.abs(primary) >= Math.abs(secondary) ? primary : secondary;
 };
 
+const HUMAN_OVERRIDE_AXIS_DEADZONE = 6000;
+
+const hasHumanNodeActivity = (state: NodeControllerStateSnapshot) => {
+  return (
+    (state.buttons >>> 0) !== 0 ||
+    state.l2State > 0 ||
+    state.r2State > 0 ||
+    Math.abs(state.leftX) > HUMAN_OVERRIDE_AXIS_DEADZONE ||
+    Math.abs(state.leftY) > HUMAN_OVERRIDE_AXIS_DEADZONE ||
+    Math.abs(state.rightX) > HUMAN_OVERRIDE_AXIS_DEADZONE ||
+    Math.abs(state.rightY) > HUMAN_OVERRIDE_AXIS_DEADZONE
+  );
+};
+
+const hasHumanFrontendActivity = (state: ControllerStateSnapshot) => {
+  return (
+    hasHumanNodeActivity(state) ||
+    state.touches.some((touch) => touch.id >= 0)
+  );
+};
+
+const buildAutopilotEffectiveState = (): ControllerStateSnapshot => {
+  const merged: ControllerStateSnapshot = {
+    buttons: autopilotControllerState.buttons >>> 0,
+    l2State: autopilotControllerState.l2State,
+    r2State: autopilotControllerState.r2State,
+    leftX: autopilotControllerState.leftX,
+    leftY: autopilotControllerState.leftY,
+    rightX: autopilotControllerState.rightX,
+    rightY: autopilotControllerState.rightY,
+    touchIdNext: 0,
+    touches: [
+      { id: -1, x: 0, y: 0 },
+      { id: -1, x: 0, y: 0 },
+    ],
+  };
+
+  if (merged.l2State > 0) {
+    merged.buttons |= ANALOG_BUTTONS.L2;
+  }
+  if (merged.r2State > 0) {
+    merged.buttons |= ANALOG_BUTTONS.R2;
+  }
+
+  return merged;
+};
+
 const buildEffectiveControllerState = (): ControllerStateSnapshot => {
+  if (autopilotControllerActive) {
+    const humanActive =
+      controllerKernel === "node"
+        ? hasHumanFrontendActivity(frontendControllerState) || hasHumanNodeActivity(nodeControllerState)
+        : hasHumanFrontendActivity(frontendControllerState);
+    if (humanActive) {
+      autopilotControllerActive = false;
+      resetNodeControllerState(autopilotControllerState);
+      log("balatro-bot overridden by human input");
+      const handler = autopilotHumanOverrideHandler;
+      if (handler) {
+        setImmediate(() => {
+          try {
+            handler();
+          } catch {
+            // ignore override listener errors
+          }
+        });
+      }
+    } else {
+      return buildAutopilotEffectiveState();
+    }
+  }
+
   if (controllerKernel !== "node") {
     return {
       ...frontendControllerState,
@@ -1699,6 +1793,44 @@ const applyEffectiveControllerState = (reason: string) => {
 const applyNodeControllerState = (state: NodeControllerStateSnapshot, reason: string) => {
   setNormalizedNodeControllerState(nodeControllerState, state);
   applyEffectiveControllerState(reason);
+};
+
+const setAutopilotControllerState = (state: ControllerStatePayload | null) => {
+  if (!state) {
+    autopilotControllerActive = false;
+    resetNodeControllerState(autopilotControllerState);
+    applyEffectiveControllerState("balatro-bot:release");
+    return;
+  }
+
+  setNormalizedNodeControllerState(autopilotControllerState, state);
+  autopilotControllerActive = true;
+  applyEffectiveControllerState("balatro-bot:drive");
+};
+
+const setAutopilotHumanOverrideHandler = (handler: (() => void) | null) => {
+  autopilotHumanOverrideHandler = handler;
+};
+
+const setVideoFrameCaptureEnabled = (enabled: boolean) => {
+  videoFrameCaptureEnabled = !!enabled;
+  if (!videoFrameCaptureEnabled) {
+    latestDecodedVideoFrame = null;
+  }
+};
+
+const captureLatestVideoFrame = (): DecodedVideoFrameSnapshot | null => {
+  if (!latestDecodedVideoFrame) {
+    return null;
+  }
+  return {
+    ...latestDecodedVideoFrame,
+    data: Buffer.from(latestDecodedVideoFrame.data),
+  };
+};
+
+const getActiveStreamRunning = () => {
+  return Boolean(streamSession && streamSessionStarted);
 };
 
 const resolveControllerKernel = (settings: StreamSessionSettings | null | undefined): ControllerKernel => {
@@ -2506,6 +2638,7 @@ const destroyVideoPipeline = () => {
   pendingChunks.length = 0;
   pendingBytes = 0;
   pendingVideoBroadcastFrame = null;
+  latestDecodedVideoFrame = null;
   videoBroadcastFlushScheduled = false;
   nativeVideoFramesInFlight = 0;
   nativeVideoFrameInFlightAtMs = 0;
@@ -2800,6 +2933,19 @@ const handleDecodedVideoChunk = (chunk: Buffer) => {
         pendingDecodedBytes: pendingBytes,
         decoderPlan: activeVideoDecoderPlanName,
       });
+    }
+
+    if (videoFrameCaptureEnabled && streamVideoConfig) {
+      latestDecodedVideoFrameSeq += 1;
+      latestDecodedVideoFrame = {
+        data: frame,
+        width: streamVideoConfig.width,
+        height: streamVideoConfig.height,
+        format: streamVideoConfig.format,
+        isHdr: streamVideoConfig.isHdr,
+        capturedAtMs: now,
+        frameSeq: latestDecodedVideoFrameSeq,
+      };
     }
 
     queueVideoBroadcastFrame(frame);
@@ -3509,6 +3655,9 @@ const cleanupSessionOnly = () => {
   resetControllerState(controllerState);
   resetControllerState(frontendControllerState);
   resetNodeControllerState(nodeControllerState);
+  resetNodeControllerState(autopilotControllerState);
+  autopilotControllerActive = false;
+  latestDecodedVideoFrame = null;
   resetControllerState(lastSubmittedControllerState);
   hasSubmittedControllerState = false;
   pendingDirectControllerState = null;
@@ -3998,6 +4147,11 @@ export const StreamSessionService = {
   stopSocketServer,
   startSession,
   setControllerStateDirect,
+  setAutopilotControllerState,
+  setAutopilotHumanOverrideHandler,
+  setVideoFrameCaptureEnabled,
+  captureLatestVideoFrame,
+  getActiveStreamRunning,
   sendKeyboardCommand,
   setLoginPin,
   setMicrophoneEnabled,

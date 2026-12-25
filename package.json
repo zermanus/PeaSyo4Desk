@@ -7,12 +7,13 @@
   "main": "app/background.js",
   "scripts": {
     "dev": "cross-env DEBUG=peasyo:* nextron",
-    "build": "nextron build",
+    "build:sidecar": "node scripts/build-balatro-sidecar.js",
+    "build": "node scripts/build-branch.js",
     "lint": "eslint . --ext .ts && eslint renderer/ --ext .tsx",
     "lint:fix": "eslint . --ext .ts --fix && eslint renderer/ --ext .tsx --fix",
     "postinstall": "electron-builder install-app-deps",
     "publish": "electron-builder -p onTag",
-    "flatpak-build": "nextron build --no-pack && electron-builder --dir"
+    "flatpak-build": "node scripts/build-balatro-sidecar.js && nextron build --no-pack && electron-builder --dir"
   },
   "dependencies": {
     "@ffmpeg-installer/ffmpeg": "^1.1.0",

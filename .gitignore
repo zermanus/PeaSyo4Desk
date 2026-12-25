@@ -73,3 +73,7 @@ yarn-error.log
 /coverage
 
 *.tsbuildinfo
+
+# Balatro Rust sidecar build artifacts
+balatro-sidecar/target/
+resources/balatro-sidecar/

@@ -40,6 +40,7 @@ type ActionBarProps = {
   onMicrophone?: () => void;
   onAdjustBrightness?: () => void;
   onAdjustFsr?: () => void;
+  onOpenBalatroAuto?: () => void;
   onDisconnect?: () => void;
   onDisconnectAndStandbyChange?: (enabled: boolean) => void;
   onTouchpadPositionChange?: (position: TouchpadPosition) => void;
@@ -181,6 +182,18 @@ function ActionBar(props: ActionBarProps) {
                         onPress={() => runAndClose(props.onAdjustFsr)}
                       >
                         {props.fsrLabel || t("FSR")}
+                      </Button>
+                    ) : null}
+
+                    {isConnected && props.onOpenBalatroAuto ? (
+                      <Button
+                        size="sm"
+                        variant="flat"
+                        color="warning"
+                        className="justify-center"
+                        onPress={() => runAndClose(props.onOpenBalatroAuto)}
+                      >
+                        {t("BalatroAutoBtn")}
                       </Button>
                     ) : null}
 

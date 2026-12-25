@@ -3976,12 +3976,47 @@ const startSession = async (args: StartStreamSessionArgs) => {
   }
 };
 
+type DecodedVideoFrameSnapshot = {
+  data: Buffer;
+  width: number;
+  height: number;
+  format: StreamPixelFormat;
+  isHdr: boolean;
+  capturedAtMs: number;
+  frameSeq: number;
+};
+
+const setAutopilotControllerState = (_state: ControllerStatePayload | null) => {
+  // Autopilot input is only supported in FFmpeg mode.
+};
+
+const setAutopilotHumanOverrideHandler = (_handler: (() => void) | null) => {
+  // Autopilot input is only supported in FFmpeg mode.
+};
+
+const setVideoFrameCaptureEnabled = (_enabled: boolean) => {
+  // Raw NV12 frame capture is only supported in FFmpeg mode.
+};
+
+const captureLatestVideoFrame = (): DecodedVideoFrameSnapshot | null => {
+  return null;
+};
+
+const getActiveStreamRunning = () => {
+  return Boolean(streamSession && streamSessionStarted);
+};
+
 export const StreamSessionService = {
   attachStreamWebContents,
   startSocketServer,
   stopSocketServer,
   startSession,
   setControllerStateDirect,
+  setAutopilotControllerState,
+  setAutopilotHumanOverrideHandler,
+  setVideoFrameCaptureEnabled,
+  captureLatestVideoFrame,
+  getActiveStreamRunning,
   sendKeyboardCommand,
   setLoginPin,
   setMicrophoneEnabled,

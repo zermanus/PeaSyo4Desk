@@ -95,6 +95,7 @@ export interface Gt7TelemetryFrame {
   // Derived kinematics (GT7 left-handed XZ plane: X right, Z forward, Y up)
   planarSpeedMps: number;
   headingRad: number; // atan2(vx, vz)
+  bodySlipRad?: number; // chassis sideslip angle (+ = nose left of velocity vector)
 }
 
 export interface TrackPoint {

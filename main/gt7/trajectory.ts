@@ -98,6 +98,126 @@ export const sanitizeProfileId = (name: string): string => {
   return `${slug || "track"}-${stamp}`;
 };
 
+const recomputeTrackGeometry = (
+  points: TrackPoint[],
+  sampleStepM: number
+): number => {
+  // Unit tangents (tx, tz) via symmetric finite differences
+  const tanWin = Math.max(1, Math.round(1.5 / sampleStepM));
+  for (let i = 0; i < points.length; i += 1) {
+    const i0 = Math.max(0, i - tanWin);
+    const i1 = Math.min(points.length - 1, i + tanWin);
+    const dx = points[i1].x - points[i0].x;
+    const dz = points[i1].z - points[i0].z;
+    const mag = Math.hypot(dx, dz);
+    if (mag > 1e-6) {
+      points[i].tx = dx / mag;
+      points[i].tz = dz / mag;
+    } else if (i > 0) {
+      points[i].tx = points[i - 1].tx;
+      points[i].tz = points[i - 1].tz;
+    }
+  }
+
+  // Signed curvature in GT7 right-handed Y-up XZ plane
+  const curvWin = Math.max(2, Math.round(CURVATURE_WINDOW_M / sampleStepM));
+  for (let i = 0; i < points.length; i += 1) {
+    const i0 = Math.max(0, i - curvWin);
+    const i1 = Math.min(points.length - 1, i + curvWin);
+    const ds = points[i1].s - points[i0].s;
+    if (ds < 0.5) {
+      points[i].curvature = 0;
+      continue;
+    }
+    const dtx = (points[i1].tx - points[i0].tx) / ds;
+    const dtz = (points[i1].tz - points[i0].tz) / ds;
+    const curv = dtx * points[i].tz - dtz * points[i].tx;
+    points[i].curvature = Math.max(-0.25, Math.min(0.25, curv));
+  }
+
+  // Steering sign correlation check against yaw rate
+  const expectedYaw: number[] = [];
+  const observedYaw: number[] = [];
+  for (const pt of points) {
+    if (pt.vRef > 5.0 && Math.abs(pt.curvature) > 0.002) {
+      expectedYaw.push(pt.curvature * pt.vRef);
+      observedYaw.push(pt.yawRateRef);
+    }
+  }
+  return computePearson(expectedYaw, observedYaw);
+};
+
+export const repairLeadingTeleportProfile = (
+  profile: TrackProfile
+): { profile: TrackProfile; trimmedM: number } => {
+  const pts = profile.points;
+  if (!pts || pts.length < 80) {
+    return { profile, trimmedM: 0 };
+  }
+
+  const maxLeadingS = profile.totalLengthM * 0.45;
+  let lastFlatEndIdx = -1;
+  let runStart = 0;
+
+  for (let i = 1; i < pts.length; i += 1) {
+    const prev = pts[i - 1];
+    const curr = pts[i];
+    const isFlat =
+      Math.abs(curr.vRef - prev.vRef) < 1e-6 &&
+      Math.abs(curr.steerRef - prev.steerRef) < 1e-6;
+    if (!isFlat) {
+      const runLen = i - runStart;
+      if (runLen >= 40 && pts[runStart].s <= maxLeadingS) {
+        lastFlatEndIdx = i - 1;
+      }
+      runStart = i;
+    }
+  }
+
+  if (lastFlatEndIdx < 0) {
+    return { profile, trimmedM: 0 };
+  }
+
+  const tailCount = pts.length - (lastFlatEndIdx + 1);
+  if (tailCount < 40) {
+    return { profile, trimmedM: 0 };
+  }
+
+  const offsetS = pts[lastFlatEndIdx + 1].s;
+  const trimmedPts: TrackPoint[] = pts.slice(lastFlatEndIdx + 1).map((pt) => ({
+    ...pt,
+    s: pt.s - offsetS,
+  }));
+  const steeringSignCorrelation = recomputeTrackGeometry(
+    trimmedPts,
+    profile.sampleStepM
+  );
+  const newTotalLengthM = Number(
+    trimmedPts[trimmedPts.length - 1].s.toFixed(2)
+  );
+
+  const repairedProfile: TrackProfile = {
+    ...profile,
+    updatedAt: new Date().toISOString(),
+    totalLengthM: newTotalLengthM,
+    pointCount: trimmedPts.length,
+    isStandingStart: trimmedPts[0].vRef < 2.0,
+    steeringSignCorrelation: Number(steeringSignCorrelation.toFixed(4)),
+    startX: trimmedPts[0].x,
+    startZ: trimmedPts[0].z,
+    points: trimmedPts,
+  };
+  const activeDurationMs = computeActiveDemoDurationMs(repairedProfile);
+  if (activeDurationMs > 0) {
+    repairedProfile.demoDurationMs = activeDurationMs;
+  }
+
+  return {
+    profile: repairedProfile,
+    trimmedM: Number(offsetS.toFixed(1)),
+  };
+};
+
 export class DemoRecorder {
   private name = "GT7 Demo";
   private samples: RawDemoSample[] = [];
@@ -113,6 +233,8 @@ export class DemoRecorder {
   private hasSteeringField = false;
   private autoLoopDetected = false;
   private lastFlagsRaw: number | null = null;
+  private lastLapCount: number | null = null;
+  private sawResetTransition = false;
   private flagsHistory: Array<{ tMs: number; raw: number }> = [];
 
   start(name: string) {
@@ -130,6 +252,8 @@ export class DemoRecorder {
     this.hasSteeringField = false;
     this.autoLoopDetected = false;
     this.lastFlagsRaw = null;
+    this.lastLapCount = null;
+    this.sawResetTransition = false;
     this.flagsHistory = [];
   }
 
@@ -137,6 +261,8 @@ export class DemoRecorder {
     accepted: boolean;
     flagsChanged?: { prev: number | null; next: number };
     motionJustStarted?: boolean;
+    restartedAfterTeleport?: boolean;
+    teleportDistM?: number;
     loopDetectedNow?: boolean;
   } {
     if (this.autoLoopDetected) {
@@ -165,10 +291,22 @@ export class DemoRecorder {
       this.packetFormat = frame.packetFormat;
     }
 
+    // Skip non-driving transition/loading frames (e.g., menu -> demo lapCount=-1 reset)
+    if (frame.flags.loading || frame.lapCount < 0) {
+      if (this.motionStarted) {
+        this.sawResetTransition = true;
+      }
+      this.lastLapCount = frame.lapCount;
+      return { accepted: false, flagsChanged };
+    }
+
     let motionJustStarted = false;
+    let restartedAfterTeleport = false;
+    let teleportDistM: number | undefined;
     if (!this.motionStarted) {
       const moving = frame.speedMps > 0.4 || frame.throttle > 0.05;
       if (!moving) {
+        this.lastLapCount = frame.lapCount;
         return { accepted: false, flagsChanged };
       }
       this.motionStarted = true;
@@ -176,22 +314,45 @@ export class DemoRecorder {
       this.isStandingStart = frame.speedMps < 2.0;
       this.lastPosX = frame.posX;
       this.lastPosZ = frame.posZ;
+      this.lastLapCount = frame.lapCount;
       motionJustStarted = true;
     } else {
       const stepDist = Math.hypot(
         frame.posX - this.lastPosX,
         frame.posZ - this.lastPosZ
       );
+      const menuToDemoStart =
+        this.lastLapCount !== null &&
+        this.lastLapCount <= 0 &&
+        frame.lapCount >= 1;
+
       if (
-        this.totalDistanceM >= LOOP_MIN_DISTANCE_M &&
-        stepDist > LOOP_TELEPORT_THRESHOLD_M
+        stepDist > LOOP_TELEPORT_THRESHOLD_M ||
+        this.sawResetTransition ||
+        menuToDemoStart
       ) {
-        this.autoLoopDetected = true;
-        return { accepted: false, flagsChanged, loopDetectedNow: true };
+        if (this.totalDistanceM < LOOP_MIN_DISTANCE_M || menuToDemoStart) {
+          this.samples = [];
+          this.totalDistanceM = 0;
+          this.startTimeMs = frame.receivedAtMs;
+          this.isStandingStart = frame.speedMps < 2.0;
+          this.lastPosX = frame.posX;
+          this.lastPosZ = frame.posZ;
+          this.sawResetTransition = false;
+          this.lastLapCount = frame.lapCount;
+          restartedAfterTeleport = true;
+          teleportDistM = Number(stepDist.toFixed(1));
+        } else {
+          this.autoLoopDetected = true;
+          this.lastLapCount = frame.lapCount;
+          return { accepted: false, flagsChanged, loopDetectedNow: true };
+        }
+      } else {
+        this.totalDistanceM += stepDist;
+        this.lastPosX = frame.posX;
+        this.lastPosZ = frame.posZ;
+        this.lastLapCount = frame.lapCount;
       }
-      this.totalDistanceM += stepDist;
-      this.lastPosX = frame.posX;
-      this.lastPosZ = frame.posZ;
     }
 
     const hasSteer = frame.wheelRotation !== undefined;
@@ -216,7 +377,13 @@ export class DemoRecorder {
       yawRate: frame.angVelY,
     });
 
-    return { accepted: true, flagsChanged, motionJustStarted };
+    return {
+      accepted: true,
+      flagsChanged,
+      motionJustStarted,
+      restartedAfterTeleport,
+      teleportDistM,
+    };
   }
 
   getProgress() {
@@ -244,18 +411,49 @@ export class DemoRecorder {
       return null;
     }
 
+    // 0. Defense-in-depth: split raw samples on teleport jumps and keep the longest contiguous segment
+    const segments: RawDemoSample[][] = [];
+    let segStart = 0;
+    for (let i = 1; i < this.samples.length; i += 1) {
+      const prev = this.samples[i - 1];
+      const curr = this.samples[i];
+      if (Math.hypot(curr.x - prev.x, curr.z - prev.z) > LOOP_TELEPORT_THRESHOLD_M) {
+        segments.push(this.samples.slice(segStart, i));
+        segStart = i;
+      }
+    }
+    segments.push(this.samples.slice(segStart));
+
+    let cleanSamples = segments[0];
+    let bestSegLen = -1;
+    for (const seg of segments) {
+      let segLen = 0;
+      for (let i = 1; i < seg.length; i += 1) {
+        segLen += Math.hypot(seg[i].x - seg[i - 1].x, seg[i].z - seg[i - 1].z);
+      }
+      if (segLen >= bestSegLen) {
+        bestSegLen = segLen;
+        cleanSamples = seg;
+      }
+    }
+    if (cleanSamples.length < 20 || bestSegLen < 20) {
+      return null;
+    }
+    const baseTMs = cleanSamples[0].tMs;
+    const isStandingStart = cleanSamples[0].speedMps < 2.0;
+
     // 1. Light moving-average smoothing (window = 3) on XZ to reduce replay jitter
-    const smoothedX = new Array<number>(this.samples.length);
-    const smoothedZ = new Array<number>(this.samples.length);
-    for (let i = 0; i < this.samples.length; i += 1) {
+    const smoothedX = new Array<number>(cleanSamples.length);
+    const smoothedZ = new Array<number>(cleanSamples.length);
+    for (let i = 0; i < cleanSamples.length; i += 1) {
       const i0 = Math.max(0, i - 1);
-      const i1 = Math.min(this.samples.length - 1, i + 1);
+      const i1 = Math.min(cleanSamples.length - 1, i + 1);
       let sx = 0;
       let sz = 0;
       let cnt = 0;
       for (let j = i0; j <= i1; j += 1) {
-        sx += this.samples[j].x;
-        sz += this.samples[j].z;
+        sx += cleanSamples[j].x;
+        sz += cleanSamples[j].z;
         cnt += 1;
       }
       smoothedX[i] = sx / cnt;
@@ -263,9 +461,9 @@ export class DemoRecorder {
     }
 
     // 2. Build cumulative arc length strictly increasing
-    const rawS = new Array<number>(this.samples.length);
+    const rawS = new Array<number>(cleanSamples.length);
     rawS[0] = 0;
-    for (let i = 1; i < this.samples.length; i += 1) {
+    for (let i = 1; i < cleanSamples.length; i += 1) {
       const d = Math.hypot(
         smoothedX[i] - smoothedX[i - 1],
         smoothedZ[i] - smoothedZ[i - 1]
@@ -293,8 +491,8 @@ export class DemoRecorder {
       const span = s1 - s0;
       const t = span > 1e-6 ? Math.max(0, Math.min(1, (targetS - s0) / span)) : 0;
 
-      const a = this.samples[cursor];
-      const b = this.samples[cursor + 1];
+      const a = cleanSamples[cursor];
+      const b = cleanSamples[cursor + 1];
       points.push({
         s: targetS,
         x: lerp(smoothedX[cursor], smoothedX[cursor + 1], t),
@@ -312,58 +510,15 @@ export class DemoRecorder {
       });
     }
 
-    // 4. Unit tangents (tx, tz) via symmetric finite differences
-    const tanWin = Math.max(1, Math.round(1.5 / sampleStepM));
-    for (let i = 0; i < points.length; i += 1) {
-      const i0 = Math.max(0, i - tanWin);
-      const i1 = Math.min(points.length - 1, i + tanWin);
-      const dx = points[i1].x - points[i0].x;
-      const dz = points[i1].z - points[i0].z;
-      const mag = Math.hypot(dx, dz);
-      if (mag > 1e-6) {
-        points[i].tx = dx / mag;
-        points[i].tz = dz / mag;
-      } else if (i > 0) {
-        points[i].tx = points[i - 1].tx;
-        points[i].tz = points[i - 1].tz;
-      }
-    }
-
-    // 5. Signed curvature in GT7 XZ left-handed frame:
-    // Right normal n = (tz, -tx). Turning RIGHT (clockwise top-down) yields
-    // d(t)/ds · n = dtx * tz - dtz * tx > 0.
-    const curvWin = Math.max(2, Math.round(CURVATURE_WINDOW_M / sampleStepM));
-    for (let i = 0; i < points.length; i += 1) {
-      const i0 = Math.max(0, i - curvWin);
-      const i1 = Math.min(points.length - 1, i + curvWin);
-      const ds = points[i1].s - points[i0].s;
-      if (ds < 0.5) {
-        points[i].curvature = 0;
-        continue;
-      }
-      const dtx = (points[i1].tx - points[i0].tx) / ds;
-      const dtz = (points[i1].tz - points[i0].tz) / ds;
-      const curv = dtx * points[i].tz - dtz * points[i].tx;
-      points[i].curvature = Math.max(-0.25, Math.min(0.25, curv));
-    }
-
-    // 6. Steering sign correlation check against yaw rate (and wheelRotation if available)
-    const expectedYaw: number[] = [];
-    const observedYaw: number[] = [];
-    for (const pt of points) {
-      if (pt.vRef > 5.0 && Math.abs(pt.curvature) > 0.002) {
-        expectedYaw.push(pt.curvature * pt.vRef);
-        observedYaw.push(pt.yawRateRef);
-      }
-    }
-    const steeringSignCorrelation = computePearson(expectedYaw, observedYaw);
+    // 4-6. Tangents, signed curvature, and steering sign correlation
+    const steeringSignCorrelation = recomputeTrackGeometry(points, sampleStepM);
 
     // 7. Shift RPM estimate
-    const alertRpms = this.samples
+    const alertRpms = cleanSamples
       .map((s) => s.minAlertRpm)
       .filter((r) => r > 1500 && r < 25000);
     let maxRpm = 0;
-    for (const s of this.samples) {
+    for (const s of cleanSamples) {
       if (s.rpm > maxRpm && s.rpm < 25000) {
         maxRpm = s.rpm;
       }
@@ -378,9 +533,9 @@ export class DemoRecorder {
 
     const nowIso = new Date().toISOString();
     const profileId = id || sanitizeProfileId(this.name);
-    const demoDurationMs = this.samples[this.samples.length - 1].tMs;
+    const demoDurationMs = cleanSamples[cleanSamples.length - 1].tMs - baseTMs;
 
-    return {
+    const compiled: TrackProfile = {
       id: profileId,
       name: this.name,
       createdAt: nowIso,
@@ -390,7 +545,7 @@ export class DemoRecorder {
       demoDurationMs: Math.round(demoDurationMs),
       sampleStepM,
       pointCount: points.length,
-      isStandingStart: this.isStandingStart,
+      isStandingStart,
       estimatedShiftRpm,
       packetFormat: this.packetFormat,
       hasSteeringField: this.hasSteeringField,
@@ -399,6 +554,10 @@ export class DemoRecorder {
       startZ: points[0].z,
       points,
     };
+    const activeDurationMs = computeActiveDemoDurationMs(compiled);
+    compiled.demoDurationMs =
+      activeDurationMs > 0 ? activeDurationMs : Math.round(demoDurationMs);
+    return compiled;
   }
 }
 
@@ -440,6 +599,103 @@ export const sampleAtS = (profile: TrackProfile, targetS: number): TrackPoint =>
 };
 
 /**
+ * Detects the true start-gate arc length on rolling-start license demos where
+ * GT7 spawns ~0.75-1.0s before "GO!" while the rolling-start AI still owns steering.
+ */
+export const detectEffectiveStartS = (profile: TrackProfile): number => {
+  const pts = profile.points;
+  const totalLen = profile.totalLengthM;
+  if (
+    profile.isStandingStart ||
+    !profile.hasSteeringField ||
+    !pts ||
+    pts.length < 60 ||
+    totalLen < 100
+  ) {
+    return 0;
+  }
+
+  const step = Math.max(2, Math.round(2.0 / Math.max(0.1, profile.sampleStepM)));
+  const maxIdx = pts.length - step - 1;
+  if (maxIdx <= step) {
+    return 0;
+  }
+
+  const baselineD2: number[] = [];
+  for (let i = step; i <= maxIdx; i += 1) {
+    const s = pts[i].s;
+    if (s > 10.0) break;
+    if (s >= 2.0) {
+      const d2 = Math.abs(
+        pts[i + step].steerRef - 2 * pts[i].steerRef + pts[i - step].steerRef
+      );
+      baselineD2.push(d2);
+    }
+  }
+
+  let baseline = 0;
+  if (baselineD2.length > 0) {
+    baselineD2.sort((a, b) => a - b);
+    baseline = baselineD2[Math.floor(baselineD2.length * 0.5)];
+  }
+  const threshold = Math.max(0.015, baseline * 3.5);
+  const maxStartS = Math.min(60.0, totalLen * 0.15);
+
+  for (let i = step; i <= maxIdx; i += 1) {
+    const s = pts[i].s;
+    if (s < 12.0) continue;
+    if (s > maxStartS) break;
+    const d2 = Math.abs(
+      pts[i + step].steerRef - 2 * pts[i].steerRef + pts[i - step].steerRef
+    );
+    if (d2 >= threshold) {
+      return s;
+    }
+  }
+
+  return 0;
+};
+
+/**
+ * Integrates demo travel time between effective start gate and effective finish line
+ * so displayed demo duration matches GT7's actual timed window.
+ */
+export const computeActiveDemoDurationMs = (profile: TrackProfile): number => {
+  const pts = profile.points;
+  if (!pts || pts.length < 2) {
+    return profile.demoDurationMs;
+  }
+  const startS = detectEffectiveStartS(profile);
+  const finishS = detectEffectiveFinishS(profile);
+  if (finishS <= startS + 10) {
+    return profile.demoDurationMs;
+  }
+
+  let totalSec = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    const s0 = pts[i - 1].s;
+    const s1 = pts[i].s;
+    if (s1 <= startS) continue;
+    if (s0 >= finishS) break;
+
+    const segStart = Math.max(s0, startS);
+    const segEnd = Math.min(s1, finishS);
+    const ds = segEnd - segStart;
+    if (ds <= 0) continue;
+
+    const span = s1 - s0;
+    const t0 = span > 1e-6 ? (segStart - s0) / span : 0;
+    const t1 = span > 1e-6 ? (segEnd - s0) / span : 1;
+    const v0 = lerp(pts[i - 1].vRef, pts[i].vRef, t0);
+    const v1 = lerp(pts[i - 1].vRef, pts[i].vRef, t1);
+    const vAvg = Math.max(0.5, 0.5 * (v0 + v1));
+    totalSec += ds / vAvg;
+  }
+
+  return Math.round(totalSec * 1000);
+};
+
+/**
  * Detects the true finish-line arc length when a recorded demo includes
  * post-finish AI coasting/braking tail (e.g. IB-3 coasting from 1450m to 1568m).
  */
@@ -455,7 +711,7 @@ export const detectEffectiveFinishS = (profile: TrackProfile): number => {
   while (idx > 1 && pts[idx].s >= minAllowedS) {
     const pt = pts[idx];
     const prev = pts[idx - 1];
-    if (pt.throttleRef < 0.08 && pt.vRef <= prev.vRef + 0.35) {
+    if (pt.throttleRef < 0.20 && pt.vRef <= prev.vRef + 0.35) {
       idx -= 1;
     } else {
       break;
@@ -464,7 +720,13 @@ export const detectEffectiveFinishS = (profile: TrackProfile): number => {
 
   const boundaryS = pts[idx].s;
   const tailLen = totalLen - boundaryS;
-  if (tailLen >= 15 && pts[idx].throttleRef >= 0.2) {
+  let preBoundaryMaxThrottle = 0;
+  for (let j = Math.max(0, idx - 6); j <= idx; j += 1) {
+    if (pts[j].throttleRef > preBoundaryMaxThrottle) {
+      preBoundaryMaxThrottle = pts[j].throttleRef;
+    }
+  }
+  if (tailLen >= 15 && preBoundaryMaxThrottle >= 0.2) {
     return boundaryS;
   }
 
@@ -621,6 +883,7 @@ export const listTrackProfiles = (
       const raw = readFileSync(path.join(profilesDir, file), "utf8");
       const profile = JSON.parse(raw) as TrackProfile;
       if (!profile || !profile.id) continue;
+      const activeMs = computeActiveDemoDurationMs(profile);
       summaries.push({
         id: profile.id,
         name: profile.name,
@@ -628,7 +891,7 @@ export const listTrackProfiles = (
         updatedAt: profile.updatedAt,
         carCode: profile.carCode,
         totalLengthM: profile.totalLengthM,
-        demoDurationMs: profile.demoDurationMs,
+        demoDurationMs: activeMs > 0 ? activeMs : profile.demoDurationMs,
         pointCount: profile.pointCount || (profile.points?.length ?? 0),
         isStandingStart: profile.isStandingStart,
         packetFormat: profile.packetFormat,

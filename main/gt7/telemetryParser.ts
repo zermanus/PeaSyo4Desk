@@ -48,6 +48,55 @@ const headingFromQuaternionXZ = (
   return Math.atan2(fx, fz);
 };
 
+/**
+ * Computes chassis body sideslip angle (rad) by rotating world velocity into the
+ * car's local frame using the unit orientation quaternion (x, y, z, w).
+ * Axis-invariant for both -Z and +Z local forward conventions.
+ * Positive = nose pointing LEFT of velocity vector (same sign as angVelY > 0).
+ */
+export const computeBodySlipRad = (
+  velX: number,
+  velY: number,
+  velZ: number,
+  rotX: number,
+  rotY: number,
+  rotZ: number,
+  rotW: number,
+  planarSpeedMps: number
+): number | undefined => {
+  if (planarSpeedMps <= 4.0) {
+    return undefined;
+  }
+  const qNorm = Math.hypot(rotX, rotY, rotZ, rotW);
+  if (!Number.isFinite(qNorm) || Math.abs(qNorm - 1.0) > 0.08) {
+    return undefined;
+  }
+  const qx = rotX / qNorm;
+  const qy = rotY / qNorm;
+  const qz = rotZ / qNorm;
+  const qw = rotW / qNorm;
+
+  // Rotate world velocity into local frame via conjugate quaternion p = (-qx, -qy, -qz, qw)
+  const px = -qx;
+  const py = -qy;
+  const pz = -qz;
+  const pw = qw;
+  const tx = 2 * (py * velZ - pz * velY);
+  const ty = 2 * (pz * velX - px * velZ);
+  const tz = 2 * (px * velY - py * velX);
+  const vLocalX = velX + pw * tx + (py * tz - pz * ty);
+  const vLocalZ = velZ + pw * tz + (px * ty - py * tx);
+
+  const fwdSign = vLocalZ < 0 ? -1 : 1;
+  const vFwd = fwdSign * vLocalZ;
+  const vRight = -fwdSign * vLocalX;
+  if (vFwd < 2.0) {
+    return undefined;
+  }
+  const slipRad = Math.atan2(vRight, vFwd);
+  return Number.isFinite(slipRad) && Math.abs(slipRad) < 1.2 ? slipRad : undefined;
+};
+
 export const parseGt7TelemetryBuffer = (
   decrypted: Buffer,
   options: {
@@ -139,6 +188,16 @@ export const parseGt7TelemetryBuffer = (
     planarSpeedMps > 1.5
       ? Math.atan2(velX, velZ)
       : headingFromQuaternionXZ(rotX, rotY, rotZ, rotW);
+  const bodySlipRad = computeBodySlipRad(
+    velX,
+    velY,
+    velZ,
+    rotX,
+    rotY,
+    rotZ,
+    rotW,
+    planarSpeedMps
+  );
 
   const frame: Gt7TelemetryFrame = {
     receivedAtMs: options.receivedAtMs,
@@ -184,6 +243,7 @@ export const parseGt7TelemetryBuffer = (
     flags,
     planarSpeedMps,
     headingRad,
+    bodySlipRad,
   };
 
   if (decrypted.length >= 316) {

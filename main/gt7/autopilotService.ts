@@ -21,6 +21,7 @@ import {
   DemoRecorder,
   listTrackProfiles,
   loadTrackProfile,
+  repairLeadingTeleportProfile,
   saveTrackProfile,
 } from "./trajectory";
 import { Gt7UdpClient } from "./udpClient";
@@ -87,6 +88,7 @@ export class Gt7AutopilotService {
   private lastProgressM = 0;
   private lastLateralErrorM = 0;
   private lastHeadingErrorDeg = 0;
+  private lastCurvature = 0;
   private lastVRefKmh = 0;
   private lastCmdSteer = 0;
   private lastCmdThrottle = 0;
@@ -94,7 +96,12 @@ export class Gt7AutopilotService {
   private offTrackSinceMs: number | null = null;
   private stuckSinceMs: number | null = null;
   private throttleCutSinceMs: number | null = null;
+  private preCutProgressM: number | null = null;
+  private preCutLateralErrorM: number | null = null;
+  private preCutCurvature: number | null = null;
   private finishCutSinceMs: number | null = null;
+  private troubleStartProgressM: number | null = null;
+  private troubleRecoveredSinceM: number | null = null;
   private lastTraceLogAtMs = 0;
   private lastStatusPushAtMs = 0;
   private retryTimers: NodeJS.Timeout[] = [];
@@ -437,6 +444,37 @@ export class Gt7AutopilotService {
   }
 
   private setActiveProfile(profile: TrackProfile) {
+    const repaired = repairLeadingTeleportProfile(profile);
+    if (repaired.trimmedM > 0) {
+      profile = repaired.profile;
+      saveTrackProfile(this.profilesDir, profile);
+      this.logger.warn(
+        "profile",
+        "Detected and auto-repaired leading pre-demo teleport segment in TrackProfile",
+        {
+          id: profile.id,
+          trimmedM: repaired.trimmedM,
+          newTotalLengthM: profile.totalLengthM,
+          newStartPos: [
+            Number(profile.startX.toFixed(2)),
+            Number(profile.startZ.toFixed(2)),
+          ],
+        }
+      );
+      this.optimizer = new OnlineGoldOptimizer(profile.id, profile.totalLengthM);
+      saveOptimizerCheckpoint(this.modelsDir, this.optimizer);
+      this.activeProfile = profile;
+      this.bestLapTimeSec = this.optimizer.bestLapTimeSec;
+      const candidate = this.optimizer.getActiveCandidate();
+      this.controller = new Gt7HybridController(
+        profile,
+        this.config,
+        candidate.segments,
+        candidate.mlp
+      );
+      return;
+    }
+
     this.activeProfile = profile;
     const savedCheckpoint = loadOptimizerCheckpoint(this.modelsDir, profile.id);
     if (savedCheckpoint) {
@@ -444,12 +482,19 @@ export class Gt7AutopilotService {
         Array.isArray(savedCheckpoint.history) &&
         savedCheckpoint.history.some((h) => h.maxAbsLateralErrorM > 15) &&
         (savedCheckpoint.bestSegments?.[0]?.speedScaleDelta ?? 0) < 0;
-      if (hasPoisonedV1) {
+      const hasPoisonedUnfinishedMlp =
+        savedCheckpoint.bestLapTimeSec === null &&
+        Boolean(savedCheckpoint.bestMlp) &&
+        ((savedCheckpoint.bestMlp.w3?.some((v) => Math.abs(v) > 1e-6) ?? false) ||
+          (savedCheckpoint.bestMlp.b3?.some((v) => Math.abs(v) > 1e-6) ?? false));
+      if (hasPoisonedV1 || hasPoisonedUnfinishedMlp) {
         this.optimizer = new OnlineGoldOptimizer(profile.id, profile.totalLengthM);
         saveOptimizerCheckpoint(this.modelsDir, this.optimizer);
         this.logger.warn(
           "optimizer",
-          "Detected poisoned pre-v2 segment trims (maxAbsLateralErrorM > 15 & seg[0] slowdown) — auto-reset optimizer to clean baseline",
+          hasPoisonedV1
+            ? "Detected poisoned pre-v2 segment trims (maxAbsLateralErrorM > 15 & seg[0] slowdown) — auto-reset optimizer to clean baseline"
+            : "Detected poisoned unfinished-run MLP weights (bestLapTimeSec=null with non-zero w3/b3) — auto-reset optimizer to clean baseline",
           { profileId: profile.id }
         );
       } else {
@@ -658,6 +703,7 @@ export class Gt7AutopilotService {
     this.lastProgressM = 0;
     this.lastLateralErrorM = 0;
     this.lastHeadingErrorDeg = 0;
+    this.lastCurvature = 0;
     this.lastVRefKmh = 0;
     this.lastCmdSteer = 0;
     this.lastCmdThrottle = 0;
@@ -665,7 +711,12 @@ export class Gt7AutopilotService {
     this.offTrackSinceMs = null;
     this.stuckSinceMs = null;
     this.throttleCutSinceMs = null;
+    this.preCutProgressM = null;
+    this.preCutLateralErrorM = null;
+    this.preCutCurvature = null;
     this.finishCutSinceMs = null;
+    this.troubleStartProgressM = null;
+    this.troubleRecoveredSinceM = null;
     this.shiftNoEffectLogged = false;
   }
 
@@ -685,6 +736,20 @@ export class Gt7AutopilotService {
           flags: formatFlagsHex(frame.flags.raw),
         });
       }
+      if (res.restartedAfterTeleport) {
+        this.logger.info(
+          "demo",
+          "Detected pre-demo teleport/transition — restarted recording cleanly at true start line",
+          {
+            jumpDistM: res.teleportDistM,
+            startPos: [
+              Number(frame.posX.toFixed(2)),
+              Number(frame.posZ.toFixed(2)),
+            ],
+            speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
+          }
+        );
+      }
       if (res.loopDetectedNow) {
         const progress = this.demoRecorder.getProgress();
         this.logger.info(
@@ -697,6 +762,27 @@ export class Gt7AutopilotService {
     }
 
     if (this.mode !== "auto_gold" || !this.activeProfile || !this.controller) {
+      return;
+    }
+
+    if (this.phase === "retrying" && this.reactiveRetryInterval !== null) {
+      const reloadDetected =
+        frame.flags.inRace &&
+        (frame.flags.loading ||
+          (this.reactiveRetryPulseCount > 0 && frame.lapCount === 0));
+      if (reloadDetected) {
+        this.logger.info(
+          "retry",
+          "Observed inRace reload at 60Hz telemetry — entering waiting_reset immediately",
+          {
+            flagsHex: formatFlagsHex(frame.flags.raw),
+            loading: frame.flags.loading,
+            lapCount: frame.lapCount,
+            pulseCount: this.reactiveRetryPulseCount,
+          }
+        );
+        this.enterWaitingResetFromReactiveRetry();
+      }
       return;
     }
 
@@ -817,6 +903,9 @@ export class Gt7AutopilotService {
     if (midRunInputCut) {
       if (this.throttleCutSinceMs === null) {
         this.throttleCutSinceMs = now;
+        this.preCutProgressM = debug.s;
+        this.preCutLateralErrorM = debug.lateralErrorM;
+        this.preCutCurvature = debug.curvature;
       }
       if (now - this.throttleCutSinceMs >= THROTTLE_CUT_NEUTRAL_MS) {
         output.leftX = 0;
@@ -825,6 +914,9 @@ export class Gt7AutopilotService {
       }
     } else {
       this.throttleCutSinceMs = null;
+      this.preCutProgressM = null;
+      this.preCutLateralErrorM = null;
+      this.preCutCurvature = null;
     }
 
     this.sendController(output);
@@ -832,6 +924,7 @@ export class Gt7AutopilotService {
     this.lastProgressM = debug.s;
     this.lastLateralErrorM = debug.lateralErrorM;
     this.lastHeadingErrorDeg = (debug.headingErrorRad * 180) / Math.PI;
+    this.lastCurvature = debug.curvature;
     this.lastVRefKmh = debug.vRefMps * 3.6;
     this.lastCmdSteer = debug.steerCmd;
     this.lastCmdThrottle = debug.throttleCmd;
@@ -854,12 +947,22 @@ export class Gt7AutopilotService {
       );
     }
 
-    if (!this.attemptTimerStarted && debug.s >= 0.5) {
-      this.attemptTimerStarted = true;
-      this.attemptStartMs = now;
+    if (this.phase === "launching" && debug.s >= 0.5) {
       this.phase = "driving";
-      this.logger.info("auto-gold", "Attempt timer started at s>=0.5m", {
+    }
+
+    const effStartS = this.controller.getEffectiveStartS();
+    const targetStartS = Math.max(0.5, effStartS);
+    if (!this.attemptTimerStarted && debug.s >= targetStartS) {
+      const overshootSec =
+        frame.speedMps > 1.0
+          ? Math.max(0, Math.min(0.15, (debug.s - targetStartS) / frame.speedMps))
+          : 0;
+      this.attemptTimerStarted = true;
+      this.attemptStartMs = now - overshootSec * 1000;
+      this.logger.info("auto-gold", "Attempt timer started at effective start gate", {
         s: Number(debug.s.toFixed(2)),
+        effStartS: Number(effStartS.toFixed(1)),
         effFinishS: Number(effFinishS.toFixed(1)),
         speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
       });
@@ -877,6 +980,20 @@ export class Gt7AutopilotService {
       const spdErr = debug.vTargetMps - frame.speedMps;
       this.sumSqSpeedErr += spdErr * spdErr;
       this.sampleCountRun += 1;
+
+      if (absLat > 1.4) {
+        if (this.troubleStartProgressM === null) {
+          this.troubleStartProgressM = debug.s;
+        }
+        this.troubleRecoveredSinceM = null;
+      } else if (absLat < 0.7 && this.troubleStartProgressM !== null) {
+        if (this.troubleRecoveredSinceM === null) {
+          this.troubleRecoveredSinceM = debug.s;
+        } else if (debug.s - this.troubleRecoveredSinceM > 35) {
+          this.troubleStartProgressM = null;
+          this.troubleRecoveredSinceM = null;
+        }
+      }
     }
 
     // 10Hz compact trace log
@@ -898,6 +1015,10 @@ export class Gt7AutopilotService {
             ? Number(debug.targetWheelRad.toFixed(3))
             : null,
         yaw: Number(debug.yawRate.toFixed(3)),
+        slipDeg:
+          debug.bodySlipDeg !== undefined
+            ? Number(debug.bodySlipDeg.toFixed(1))
+            : null,
         g: frame.currentGear,
         rpm: Math.round(frame.rpm),
         slipR: Number(frame.wheelSlipRear.toFixed(3)),
@@ -937,8 +1058,21 @@ export class Gt7AutopilotService {
     // Finish detection
     const lapTimeUpdated =
       frame.lastLapTimeMs > 0 && frame.lastLapTimeMs !== this.prevLastLapTimeMs;
+    const crossedEffFinishLine =
+      effFinishS < totalLen - 10 &&
+      progressRatio >= 0.78 &&
+      debug.s >= effFinishS + 2.0;
+    if (!crossedFinishByCut && crossedEffFinishLine) {
+      const overshootSec =
+        frame.speedMps > 1.0
+          ? Math.max(0, Math.min(0.5, (debug.s - effFinishS) / frame.speedMps))
+          : 0;
+      finishCutTimestampMs = now - overshootSec * 1000;
+    }
     const crossedFinish =
-      crossedFinishByCut || (progressRatio >= 0.7 && debug.s >= totalLen - 12);
+      crossedFinishByCut ||
+      crossedEffFinishLine ||
+      (progressRatio >= 0.7 && debug.s >= totalLen - 12);
 
     if (crossedFinish || (lapTimeUpdated && progressRatio >= 0.6)) {
       const elapsedSec = this.attemptTimerStarted
@@ -958,6 +1092,8 @@ export class Gt7AutopilotService {
           ? "Lap completed (GT7 lap timer)"
           : crossedFinishByCut
           ? `Lap completed (finish pedal cut at s=${debug.s.toFixed(1)}m)`
+          : crossedEffFinishLine
+          ? `Lap completed (effective finish gate s=${effFinishS.toFixed(1)}m)`
           : "Lap completed (monotonic timer)"
       );
       return;
@@ -1046,30 +1182,49 @@ export class Gt7AutopilotService {
       this.sampleCountRun > 0
         ? Math.sqrt(this.sumSqSpeedErr / this.sampleCountRun)
         : 0;
-    const failSegIdx =
+    const isFailure =
       outcome === "FAILED_OFFTRACK" ||
       outcome === "FAILED_STUCK" ||
-      outcome === "FAILED_GAME_FLAG"
-        ? this.optimizer.getSegmentIndex(this.lastProgressM)
-        : null;
+      outcome === "FAILED_GAME_FLAG";
+    const crashProgressM =
+      this.troubleStartProgressM ?? this.preCutProgressM ?? this.lastProgressM;
+    const failSegIdx = isFailure
+      ? this.optimizer.getSegmentIndex(crashProgressM)
+      : null;
+
+    let failLateralNudgeM = 0;
+    if (isFailure) {
+      const crashLat = this.preCutLateralErrorM ?? this.lastLateralErrorM;
+      const crashCurv = this.preCutCurvature ?? this.lastCurvature;
+      if (
+        Math.abs(crashLat) > 0.45 &&
+        Math.abs(crashCurv) > 0.004 &&
+        crashLat * crashCurv > 0
+      ) {
+        failLateralNudgeM = -Math.sign(crashCurv) * 0.35;
+      }
+    }
 
     if (lapTimeSec !== null) {
       this.lastLapTimeSec = Number(lapTimeSec.toFixed(3));
     }
 
-    const summary = this.optimizer.recordAttemptAndPrepareNext({
-      timestamp: new Date().toISOString(),
-      outcome,
-      lapTimeSec: lapTimeSec !== null ? Number(lapTimeSec.toFixed(3)) : null,
-      goldTargetSec: this.config.goldTargetSec,
-      maxProgressM: Number(this.maxProgressM.toFixed(1)),
-      progressRatio: Number(progressRatio.toFixed(4)),
-      maxAbsLateralErrorM: Number(this.maxAbsLateralErrorM.toFixed(2)),
-      rmsLateralErrorM: Number(rmsLat.toFixed(2)),
-      rmsSpeedErrorMps: Number(rmsSpeed.toFixed(2)),
-      failSegmentIndex: failSegIdx,
-      note,
-    });
+    const summary = this.optimizer.recordAttemptAndPrepareNext(
+      {
+        timestamp: new Date().toISOString(),
+        outcome,
+        lapTimeSec: lapTimeSec !== null ? Number(lapTimeSec.toFixed(3)) : null,
+        goldTargetSec: this.config.goldTargetSec,
+        maxProgressM: Number(this.maxProgressM.toFixed(1)),
+        progressRatio: Number(progressRatio.toFixed(4)),
+        maxAbsLateralErrorM: Number(this.maxAbsLateralErrorM.toFixed(2)),
+        rmsLateralErrorM: Number(rmsLat.toFixed(2)),
+        rmsSpeedErrorMps: Number(rmsSpeed.toFixed(2)),
+        failSegmentIndex: failSegIdx,
+        note,
+      },
+      { failLateralNudgeM }
+    );
 
     this.bestLapTimeSec = this.optimizer.bestLapTimeSec;
     saveOptimizerCheckpoint(this.modelsDir, this.optimizer);
@@ -1077,7 +1232,11 @@ export class Gt7AutopilotService {
     const nextCandidate = this.optimizer.getActiveCandidate();
     this.controller.setPolicy(nextCandidate.segments, nextCandidate.mlp);
 
-    this.logger.info("attempt", `Attempt #${summary.attempt}: ${summary.outcome}`, summary);
+    this.logger.info(
+      "attempt",
+      `Attempt #${summary.attempt}: ${summary.outcome}`,
+      failLateralNudgeM !== 0 ? { ...summary, failLateralNudgeM } : summary
+    );
 
     if (outcome === "GOLD") {
       this.phase = "gold_achieved";
@@ -1236,6 +1395,20 @@ export class Gt7AutopilotService {
     schedule(cursorMs + 250, enterWaitingReset);
   }
 
+  private enterWaitingResetFromReactiveRetry() {
+    this.clearRetryTimers();
+    this.releaseController();
+    this.resetRunMetrics();
+    this.resetRequestedAtMs = performance.now();
+    this.resetSawLoading = true;
+    this.prevResetPosX = this.lastFrame?.posX ?? null;
+    this.prevResetPosZ = this.lastFrame?.posZ ?? null;
+    this.lastCountdownDiagAtMs = 0;
+    this.phase = "waiting_reset";
+    this.startResetWatchdog();
+    this.pushStatus(true);
+  }
+
   private startReactiveRetryLoop(outcome: AttemptOutcome) {
     this.clearRetryTimers();
     this.phase = "retrying";
@@ -1304,23 +1477,6 @@ export class Gt7AutopilotService {
       this.retryTimers.push(t1, t2, t3);
     };
 
-    const enterWaitingResetWithReloadSeen = () => {
-      if (this.reactiveRetryInterval) {
-        clearInterval(this.reactiveRetryInterval);
-        this.reactiveRetryInterval = null;
-      }
-      this.releaseController();
-      this.resetRunMetrics();
-      this.resetRequestedAtMs = performance.now();
-      this.resetSawLoading = true;
-      this.prevResetPosX = this.lastFrame?.posX ?? null;
-      this.prevResetPosZ = this.lastFrame?.posZ ?? null;
-      this.lastCountdownDiagAtMs = 0;
-      this.phase = "waiting_reset";
-      this.startResetWatchdog();
-      this.pushStatus(true);
-    };
-
     this.reactiveRetryInterval = setInterval(() => {
       if (this.mode !== "auto_gold" || this.phase !== "retrying") {
         if (this.reactiveRetryInterval) {
@@ -1341,7 +1497,7 @@ export class Gt7AutopilotService {
           "Observed inRace+loading (0x000D) — entering waiting_reset",
           { flagsHex: formatFlagsHex(frame.flags.raw) }
         );
-        enterWaitingResetWithReloadSeen();
+        this.enterWaitingResetFromReactiveRetry();
         return;
       }
 

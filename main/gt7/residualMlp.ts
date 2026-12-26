@@ -273,7 +273,8 @@ export class OnlineGoldOptimizer {
   }
 
   recordAttemptAndPrepareNext(
-    summary: Omit<AttemptSummary, "attempt" | "reward" | "improvedBest">
+    summary: Omit<AttemptSummary, "attempt" | "reward" | "improvedBest">,
+    options?: { failLateralNudgeM?: number }
   ): AttemptSummary {
     const attempt = this.history.length + 1;
     const reward = OnlineGoldOptimizer.computeReward({
@@ -292,7 +293,9 @@ export class OnlineGoldOptimizer {
     if (improvedBest) {
       this.bestReward = reward;
       this.bestSegments = cloneSegmentTrims(this.candidateSegments);
-      this.bestMlp = this.candidateMlp.clone();
+      if (isCompleted || this.bestLapTimeSec !== null) {
+        this.bestMlp = this.candidateMlp.clone();
+      }
       if (isCompleted && summary.lapTimeSec !== null) {
         if (this.bestLapTimeSec === null || summary.lapTimeSec < this.bestLapTimeSec) {
           this.bestLapTimeSec = summary.lapTimeSec;
@@ -332,14 +335,43 @@ export class OnlineGoldOptimizer {
           ? clamp(summary.failSegmentIndex, 0, this.segmentCount - 1)
           : this.getSegmentIndex(summary.maxProgressM);
 
-      for (const offset of [-1, 0]) {
-        const idx = failIdx + offset;
-        if (idx >= 0 && idx < this.segmentCount) {
-          nextSegs[idx] = clampSegmentTrim({
-            speedScaleDelta: nextSegs[idx].speedScaleDelta - 0.04,
-            brakeAdvanceM: nextSegs[idx].brakeAdvanceM + 4.0,
-            lateralOffsetM: nextSegs[idx].lateralOffsetM * 0.5,
-          });
+      const latNudge = options?.failLateralNudgeM ?? 0;
+      if (Math.abs(latNudge) > 0.05) {
+        const insideTrimSteps: Array<{
+          offset: number;
+          speedDelta: number;
+          brakeAdv: number;
+          latDelta: number;
+        }> = [
+          { offset: -2, speedDelta: -0.01, brakeAdv: 1.5, latDelta: latNudge * 0.7 },
+          { offset: -1, speedDelta: -0.01, brakeAdv: 1.5, latDelta: latNudge },
+          { offset: 0, speedDelta: -0.01, brakeAdv: 1.0, latDelta: latNudge * 0.8 },
+        ];
+        for (const { offset, speedDelta, brakeAdv, latDelta } of insideTrimSteps) {
+          const idx = failIdx + offset;
+          if (idx >= 0 && idx < this.segmentCount) {
+            nextSegs[idx] = clampSegmentTrim({
+              speedScaleDelta: nextSegs[idx].speedScaleDelta + speedDelta,
+              brakeAdvanceM: nextSegs[idx].brakeAdvanceM + brakeAdv,
+              lateralOffsetM: nextSegs[idx].lateralOffsetM + latDelta,
+            });
+          }
+        }
+      } else {
+        const trimSteps: Array<{ offset: number; speedDelta: number; brakeAdv: number }> = [
+          { offset: -2, speedDelta: -0.03, brakeAdv: 3.0 },
+          { offset: -1, speedDelta: -0.03, brakeAdv: 3.0 },
+          { offset: 0, speedDelta: -0.02, brakeAdv: 2.0 },
+        ];
+        for (const { offset, speedDelta, brakeAdv } of trimSteps) {
+          const idx = failIdx + offset;
+          if (idx >= 0 && idx < this.segmentCount) {
+            nextSegs[idx] = clampSegmentTrim({
+              speedScaleDelta: nextSegs[idx].speedScaleDelta + speedDelta,
+              brakeAdvanceM: nextSegs[idx].brakeAdvanceM + brakeAdv,
+              lateralOffsetM: nextSegs[idx].lateralOffsetM * 0.5,
+            });
+          }
         }
       }
 
@@ -348,7 +380,7 @@ export class OnlineGoldOptimizer {
         this.bestSegments = cloneSegmentTrims(nextSegs);
       }
       this.candidateSegments = nextSegs;
-      this.candidateMlp = this.bestMlp.mutate(this.sigma * 0.5, this.rngState);
+      this.candidateMlp = this.bestMlp.clone();
       return fullSummary;
     }
 

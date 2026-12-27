@@ -226,6 +226,7 @@ export class OnlineGoldOptimizer {
   public history: AttemptSummary[] = [];
 
   private rngState: number;
+  private consecutiveFailures = 0;
 
   constructor(profileId: string, totalLengthM: number, seed = 1337) {
     this.profileId = profileId;
@@ -274,7 +275,11 @@ export class OnlineGoldOptimizer {
 
   recordAttemptAndPrepareNext(
     summary: Omit<AttemptSummary, "attempt" | "reward" | "improvedBest">,
-    options?: { failLateralNudgeM?: number }
+    options?: {
+      failLateralNudgeM?: number;
+      failIsOutsideWall?: boolean;
+      isSegmentLatAllowed?: (segIdx: number) => boolean;
+    }
   ): AttemptSummary {
     const attempt = this.history.length + 1;
     const reward = OnlineGoldOptimizer.computeReward({
@@ -317,6 +322,7 @@ export class OnlineGoldOptimizer {
     const rand = mulberry32(this.rngState);
 
     if (summary.outcome === "GOLD") {
+      this.consecutiveFailures = 0;
       // Keep the winning policy
       this.candidateSegments = cloneSegmentTrims(this.bestSegments);
       this.candidateMlp = this.bestMlp.clone();
@@ -328,34 +334,61 @@ export class OnlineGoldOptimizer {
       summary.outcome === "FAILED_STUCK" ||
       summary.outcome === "FAILED_GAME_FLAG"
     ) {
-      // Targeted conservative correction around failure segment
-      const nextSegs = cloneSegmentTrims(this.bestSegments);
+      this.consecutiveFailures += 1;
+      // Accumulate failure trims across consecutive crashes so a chronically
+      // crashing segment cannot oscillate forever back to bestSegments.
+      const baseSegs =
+        this.consecutiveFailures >= 2 ? this.candidateSegments : this.bestSegments;
+      const nextSegs = cloneSegmentTrims(baseSegs);
       const failIdx =
         summary.failSegmentIndex !== null
           ? clamp(summary.failSegmentIndex, 0, this.segmentCount - 1)
           : this.getSegmentIndex(summary.maxProgressM);
 
       const latNudge = options?.failLateralNudgeM ?? 0;
+      const allowLatAt = (idx: number): boolean =>
+        options?.isSegmentLatAllowed ? options.isSegmentLatAllowed(idx) : true;
       if (Math.abs(latNudge) > 0.05) {
-        const insideTrimSteps: Array<{
+        const trimSteps: Array<{
           offset: number;
           speedDelta: number;
           brakeAdv: number;
           latDelta: number;
-        }> = [
-          { offset: -2, speedDelta: -0.01, brakeAdv: 1.5, latDelta: latNudge * 0.7 },
-          { offset: -1, speedDelta: -0.01, brakeAdv: 1.5, latDelta: latNudge },
-          { offset: 0, speedDelta: -0.01, brakeAdv: 1.0, latDelta: latNudge * 0.8 },
-        ];
-        for (const { offset, speedDelta, brakeAdv, latDelta } of insideTrimSteps) {
+        }> = options?.failIsOutsideWall
+          ? [
+              { offset: -2, speedDelta: -0.03, brakeAdv: 3.0, latDelta: latNudge * 0.7 },
+              { offset: -1, speedDelta: -0.03, brakeAdv: 3.0, latDelta: latNudge },
+              { offset: 0, speedDelta: -0.02, brakeAdv: 2.0, latDelta: latNudge },
+              { offset: 1, speedDelta: -0.01, brakeAdv: 1.0, latDelta: latNudge * 0.7 },
+            ]
+          : [
+              { offset: -2, speedDelta: 0, brakeAdv: 0, latDelta: latNudge * 0.65 },
+              { offset: -1, speedDelta: 0, brakeAdv: 0, latDelta: latNudge },
+              { offset: 0, speedDelta: 0, brakeAdv: 0, latDelta: latNudge * 0.85 },
+            ];
+        for (const { offset, speedDelta, brakeAdv, latDelta } of trimSteps) {
           const idx = failIdx + offset;
           if (idx >= 0 && idx < this.segmentCount) {
+            const appliedLat = allowLatAt(idx) ? latDelta : 0;
             nextSegs[idx] = clampSegmentTrim({
               speedScaleDelta: nextSegs[idx].speedScaleDelta + speedDelta,
               brakeAdvanceM: nextSegs[idx].brakeAdvanceM + brakeAdv,
-              lateralOffsetM: nextSegs[idx].lateralOffsetM + latDelta,
+              lateralOffsetM: nextSegs[idx].lateralOffsetM + appliedLat,
             });
           }
+        }
+        if (
+          !options?.failIsOutsideWall &&
+          !allowLatAt(failIdx) &&
+          failIdx + 1 < this.segmentCount &&
+          allowLatAt(failIdx + 1)
+        ) {
+          const idxNext = failIdx + 1;
+          nextSegs[idxNext] = clampSegmentTrim({
+            speedScaleDelta: nextSegs[idxNext].speedScaleDelta,
+            brakeAdvanceM: nextSegs[idxNext].brakeAdvanceM,
+            lateralOffsetM: nextSegs[idxNext].lateralOffsetM + latNudge * 0.8,
+          });
         }
       } else {
         const trimSteps: Array<{ offset: number; speedDelta: number; brakeAdv: number }> = [
@@ -376,28 +409,51 @@ export class OnlineGoldOptimizer {
       }
 
       // Persist conservative fix as baseline if previous best hadn't completed
+      // or after 6+ consecutive crashes on a fragile "lucky best" policy.
       if (this.bestLapTimeSec === null) {
         this.bestSegments = cloneSegmentTrims(nextSegs);
       }
       this.candidateSegments = nextSegs;
-      this.candidateMlp = this.bestMlp.clone();
+      if (this.consecutiveFailures >= 6 && this.bestLapTimeSec !== null) {
+        const zeroMlp = ResidualMlp.createZero(this.rngState);
+        this.bestSegments = cloneSegmentTrims(nextSegs);
+        this.bestMlp = zeroMlp.clone();
+        this.candidateMlp = zeroMlp;
+      } else if (this.consecutiveFailures >= 4) {
+        this.candidateMlp = ResidualMlp.createZero(this.rngState);
+      } else {
+        this.candidateMlp = this.bestMlp.clone();
+      }
       return fullSummary;
     }
 
     if (isCompleted) {
-      // Lap completed cleanly: explore slightly faster speed & residual MLP perturbation
+      this.consecutiveFailures = 0;
+      // Lap completed cleanly: decay lingering failure conservatism and sparsely explore
       const nextSegs = cloneSegmentTrims(this.bestSegments);
+      const perturbProb = this.segmentCount > 12 ? 0.30 : 1.0;
       for (let i = 0; i < this.segmentCount; i += 1) {
-        const nudge = improvedBest ? 0.01 : 0.0;
+        let spd = nextSegs[i].speedScaleDelta;
+        let brk = nextSegs[i].brakeAdvanceM;
+        let lat = nextSegs[i].lateralOffsetM;
+        if (spd < 0) spd *= 0.88;
+        if (brk > 0) brk *= 0.88;
+        lat *= 0.90;
+        if (rand() < perturbProb) {
+          const nudge = improvedBest ? 0.008 : 0.0;
+          spd += nudge + gaussian(rand) * this.sigma * 0.20;
+          brk += gaussian(rand) * 0.9;
+          lat += gaussian(rand) * 0.08;
+        }
         nextSegs[i] = clampSegmentTrim({
-          speedScaleDelta:
-            nextSegs[i].speedScaleDelta + nudge + gaussian(rand) * this.sigma * 0.25,
-          brakeAdvanceM: nextSegs[i].brakeAdvanceM + gaussian(rand) * 1.5,
-          lateralOffsetM: nextSegs[i].lateralOffsetM + gaussian(rand) * 0.15,
+          speedScaleDelta: spd,
+          brakeAdvanceM: brk,
+          lateralOffsetM: lat,
         });
       }
       this.candidateSegments = nextSegs;
-      this.candidateMlp = this.bestMlp.mutate(this.sigma, this.rngState);
+      const mlpSigma = this.segmentCount > 12 ? this.sigma * 0.55 : this.sigma;
+      this.candidateMlp = this.bestMlp.mutate(mlpSigma, this.rngState);
       this.sigma = Math.max(0.015, this.sigma * 0.96);
       return fullSummary;
     }

@@ -42,8 +42,10 @@ export interface ControllerStepDebug {
   deltaPedalMlp: number;
   wheelRotation?: number;
   targetWheelRad?: number;
+  wheelRate?: number;
   yawRate: number;
   bodySlipDeg?: number;
+  guardFlags: string;
   shiftAction: "none" | "up" | "down";
   shiftNoEffectWarning: boolean;
   measuredLatencyMs: number | null;
@@ -84,6 +86,31 @@ const SHIFT_COOLDOWN_MS = 220;
 const MLP_MAX_DELTA_STEER = 0.28;
 const MLP_MAX_DELTA_PEDAL = 0.25;
 
+// Calibrated from real PS5 DualSense full-lock telemetry across S-2, S-1, and IA-10.
+const DUALSENSE_WHEEL_LOCK_TABLE: ReadonlyArray<readonly [number, number]> = [
+  [0, 2.95],
+  [16.7, 2.95],
+  [22.2, 2.40],
+  [30.6, 1.35],
+  [38.9, 1.00],
+  [47.2, 0.80],
+  [55.6, 0.68],
+  [70.0, 0.62],
+  [120.0, 0.58],
+];
+
+const estimateDualSenseMaxWheelRad = (speedMps: number): number => {
+  for (let k = 1; k < DUALSENSE_WHEEL_LOCK_TABLE.length; k += 1) {
+    const [v1, w1] = DUALSENSE_WHEEL_LOCK_TABLE[k];
+    if (speedMps <= v1) {
+      const [v0, w0] = DUALSENSE_WHEEL_LOCK_TABLE[k - 1];
+      const frac = (speedMps - v0) / (v1 - v0);
+      return w0 + frac * (w1 - w0);
+    }
+  }
+  return 0.58;
+};
+
 export class Gt7HybridController {
   private readonly profile: TrackProfile;
   private config: AutopilotConfig;
@@ -93,6 +120,9 @@ export class Gt7HybridController {
   private lastIndexHint = 0;
   private lastSteerCmd = 0;
   private prevCmdHistory: number[] = [0, 0, 0];
+  private wheelModelLagRad = 0;
+  private wheelSlowResidualRad = 0;
+  private lastStepMs: number | null = null;
 
   // Shift button pulse state
   private readonly demoHasGearShifts: boolean;
@@ -124,6 +154,15 @@ export class Gt7HybridController {
   private readonly features = new Float64Array(20);
   private readonly effectiveStartS: number;
   private readonly effectiveFinishS: number;
+  private readonly maxBrakeDecelMps2: number;
+  private readonly sanitizedSteerRef: Float64Array;
+  private readonly sanitizedSteerModifiedCount: number;
+  private readonly fittedYawSteerGain: number;
+  private readonly sanitizedThrottleRef: Float64Array;
+  private readonly sanitizedBrakeRef: Float64Array;
+  private readonly proactiveLatOffsetM: Float64Array;
+  private readonly proactiveSpeedScale: Float64Array;
+  private readonly proactiveCeilingZoneCount: number;
 
   constructor(
     profile: TrackProfile,
@@ -137,6 +176,36 @@ export class Gt7HybridController {
     this.mlp = mlp;
     this.effectiveStartS = detectEffectiveStartS(profile);
     this.effectiveFinishS = detectEffectiveFinishS(profile);
+    const decelWin = Math.max(
+      1,
+      Math.round(5.0 / Math.max(0.1, profile.sampleStepM))
+    );
+    const demoDecels: number[] = [];
+    for (let i = decelWin; i < profile.points.length; i += 1) {
+      const a = profile.points[i - decelWin];
+      const b = profile.points[i];
+      const ds = b.s - a.s;
+      if (
+        ds > 2.0 &&
+        b.vRef < a.vRef - 0.5 &&
+        (a.brakeRef > 0.2 || b.brakeRef > 0.2)
+      ) {
+        const dec = (a.vRef * a.vRef - b.vRef * b.vRef) / (2 * ds);
+        if (dec > 1.0 && dec < 30.0) {
+          demoDecels.push(dec);
+        }
+      }
+    }
+    let p90Decel = MAX_BRAKE_DECEL_MPS2;
+    if (demoDecels.length >= 5) {
+      demoDecels.sort((x, y) => x - y);
+      p90Decel = demoDecels[Math.floor(demoDecels.length * 0.72)];
+    }
+    this.maxBrakeDecelMps2 = clamp(
+      Math.max(MAX_BRAKE_DECEL_MPS2, p90Decel * 0.93),
+      MAX_BRAKE_DECEL_MPS2,
+      15.2
+    );
     let minGear = Infinity;
     let maxGear = -Infinity;
     for (const pt of profile.points) {
@@ -146,6 +215,517 @@ export class Gt7HybridController {
       }
     }
     this.demoHasGearShifts = maxGear > minGear;
+
+    // Physics-based Demo countersteer sanitizer + asymmetric DualSense turn-in lead.
+    // On bumpy tracks, the Demo car occasionally oversteers and countersteers
+    // mid-corner while curvature and yawRate still point into the turn. Tracking
+    // those raw countersteer dips causes a non-sliding car to unwind mid-corner.
+    const pts = profile.points;
+    const nPts = pts.length;
+    const sanitized = new Float64Array(nPts);
+    for (let i = 0; i < nPts; i += 1) {
+      sanitized[i] = pts[i].steerRef;
+    }
+    let modifiedCount = 0;
+    let fittedKYaw = 2.5;
+
+    if (profile.hasSteeringField && nPts >= 30) {
+      const ratios: number[] = [];
+      let sXX = 0;
+      let sXY = 0;
+      let sYY = 0;
+      let sXZ = 0;
+      let sYZ = 0;
+      let nBike = 0;
+      for (const p of pts) {
+        if (Math.abs(p.yawRateRef) > 0.20 && p.steerRef * p.yawRateRef > 0) {
+          ratios.push(Math.abs(p.steerRef) / Math.abs(p.yawRateRef));
+        }
+        if (
+          Math.abs(p.curvature) > 0.003 &&
+          p.steerRef * p.curvature > 0 &&
+          Math.abs(p.steerRef) > 0.25
+        ) {
+          const x = Math.abs(p.curvature);
+          const y = x * p.vRef * p.vRef;
+          const z = Math.abs(p.steerRef);
+          sXX += x * x;
+          sXY += x * y;
+          sYY += y * y;
+          sXZ += x * z;
+          sYZ += y * z;
+          nBike += 1;
+        }
+      }
+
+      if (ratios.length >= 20 && nBike >= 20) {
+        ratios.sort((a, b) => a - b);
+        fittedKYaw = clamp(ratios[Math.floor(ratios.length * 0.5)], 1.2, 6.0);
+        const det = sXX * sYY - sXY * sXY;
+        const bikeA =
+          det > 1e-12 ? clamp((sYY * sXZ - sXY * sYZ) / det, 20, 220) : 70;
+        const bikeB =
+          det > 1e-12 ? clamp((sXX * sYZ - sXY * sXZ) / det, 0, 0.12) : 0.02;
+
+        const step = Math.max(0.1, profile.sampleStepM);
+        const look6 = Math.max(1, Math.round(6 / step));
+        const look18 = Math.round(18 / step);
+        const look22 = Math.round(22 / step);
+        const rawSan = new Float64Array(nPts);
+
+        for (let i = 0; i < nPts; i += 1) {
+          const p = pts[i];
+          let w = p.steerRef;
+          const pA = pts[Math.min(nPts - 1, i + look18)];
+          const pB = pts[Math.min(nPts - 1, i + look22)];
+          if (p.yawRateRef * p.curvature > 0) {
+            const dir = Math.sign(p.curvature);
+            // Only sanitize continuing corners (never chicane reversals)
+            const continues =
+              dir * pA.curvature > 0.0025 && dir * pB.steerRef > 0.20;
+            if (continues) {
+              let preMax = -Infinity;
+              const preStart = Math.max(0, i - look22);
+              const preEnd = Math.max(0, i - look6);
+              for (let j = preStart; j <= preEnd; j += 1) {
+                const sw = dir * pts[j].steerRef;
+                if (sw > preMax) preMax = sw;
+              }
+              let postMax = -Infinity;
+              const postStart = Math.min(nPts - 1, i + look6);
+              const postEnd = Math.min(nPts - 1, i + look22);
+              for (let j = postStart; j <= postEnd; j += 1) {
+                const sw = dir * pts[j].steerRef;
+                if (sw > postMax) postMax = sw;
+              }
+              const envelopeMin = Math.min(preMax, postMax);
+              const isCountersteerDip =
+                (dir * w < 0.15 && Math.abs(p.yawRateRef) > 0.18) ||
+                (envelopeMin > 0.35 && dir * w < envelopeMin - 0.14);
+              if (isCountersteerDip) {
+                const yawW = p.yawRateRef * fittedKYaw;
+                const bikeW = (bikeA + bikeB * p.vRef * p.vRef) * p.curvature;
+                const kinMag = Math.min(Math.abs(yawW), Math.abs(bikeW));
+                if (kinMag > 0.30) {
+                  const envCap = Math.max(0.45, Math.max(preMax, postMax));
+                  const floorMag = Math.min(1.45, kinMag * 0.92, envCap);
+                  if (dir * w < floorMag) {
+                    const brakeTaper = clamp(
+                      1.0 - (p.brakeRef - 0.35) / 0.45,
+                      0,
+                      1
+                    );
+                    const blended = dir * w + (floorMag - dir * w) * brakeTaper;
+                    if (blended > dir * w + 0.01) {
+                      w = dir * blended;
+                      modifiedCount += 1;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          rawSan[i] = w;
+        }
+
+        // Smooth C1 moving average (+-3 samples = +-1.5m)
+        const sm = new Float64Array(nPts);
+        for (let i = 0; i < nPts; i += 1) {
+          let sum = 0;
+          let cnt = 0;
+          const j0 = Math.max(0, i - 3);
+          const j1 = Math.min(nPts - 1, i + 3);
+          for (let j = j0; j <= j1; j += 1) {
+            sum += rawSan[j];
+            cnt += 1;
+          }
+          sm[i] = sum / cnt;
+        }
+
+        // Continuous (C0) asymmetric DualSense turn-in lead (0.12s, gain 0.45)
+        // active only when deepening into a corner.
+        const led = new Float64Array(nPts);
+        for (let i = 0; i < nPts; i += 1) {
+          let w = sm[i];
+          const lookIdx = Math.min(
+            nPts - 1,
+            i + Math.round((pts[i].vRef * 0.12) / step)
+          );
+          const wF = sm[lookIdx];
+          const dir = Math.sign(wF);
+          if (
+            dir !== 0 &&
+            Math.abs(wF) > 0.35 &&
+            dir * wF > dir * w + 0.05 &&
+            dir * w >= -0.10
+          ) {
+            const ramp = clamp((Math.abs(wF) - 0.35) / 0.20, 0, 1);
+            const signRamp = clamp((dir * w + 0.10) / 0.20, 0, 1);
+            const growRamp = clamp((dir * wF - dir * w - 0.05) / 0.15, 0, 1);
+            w = w + 0.45 * ramp * signRamp * growRamp * (wF - w);
+          }
+          led[i] = w;
+        }
+
+        // Final [0.25, 0.50, 0.25] smoothing filter
+        for (let i = 0; i < nPts; i += 1) {
+          const a0 = led[Math.max(0, i - 1)];
+          const a1 = led[i];
+          const a2 = led[Math.min(nPts - 1, i + 1)];
+          sanitized[i] = 0.25 * a0 + 0.50 * a1 + 0.25 * a2;
+        }
+      }
+    }
+
+    this.sanitizedSteerRef = sanitized;
+    this.sanitizedSteerModifiedCount = modifiedCount;
+    this.fittedYawSteerGain = fittedKYaw;
+
+    // Filter artificial Demo upshift ignition-cut throttle dips across upshifts.
+    const sanThr = new Float64Array(nPts);
+    for (let i = 0; i < nPts; i += 1) {
+      sanThr[i] = pts[i].throttleRef;
+    }
+    const stepM = Math.max(0.1, profile.sampleStepM);
+    for (let i = 1; i < nPts; i += 1) {
+      if (
+        pts[i].gearRef > pts[i - 1].gearRef &&
+        pts[i - 1].gearRef >= 1 &&
+        pts[i].brakeRef < 0.05
+      ) {
+        const maxPreSteps = Math.max(
+          4,
+          Math.round(Math.max(10, pts[i].vRef * 0.32) / stepM)
+        );
+        const maxPostSteps = Math.max(
+          6,
+          Math.round(Math.max(16, pts[i].vRef * 0.52) / stepM)
+        );
+        let iPre = -1;
+        for (let j = i - 1; j >= Math.max(0, i - maxPreSteps); j -= 1) {
+          if (pts[j].brakeRef >= 0.05) break;
+          if (pts[j].throttleRef >= 0.96) {
+            iPre = j;
+            break;
+          }
+          if (iPre === -1 && pts[j].throttleRef >= 0.85) {
+            iPre = j;
+          }
+        }
+        let iPost = -1;
+        for (let j = i + 1; j <= Math.min(nPts - 1, i + maxPostSteps); j += 1) {
+          if (pts[j].brakeRef >= 0.05) break;
+          if (pts[j].throttleRef >= 0.96) {
+            iPost = j;
+            break;
+          }
+          if (iPost === -1 && pts[j].throttleRef >= 0.85) {
+            iPost = j;
+          }
+        }
+        if (iPre !== -1 && iPost !== -1) {
+          const fillThr = Math.min(
+            pts[iPre].throttleRef,
+            pts[iPost].throttleRef
+          );
+          for (let j = iPre; j <= iPost; j += 1) {
+            if (pts[j].brakeRef < 0.05 && sanThr[j] < fillThr) {
+              sanThr[j] = fillThr;
+            }
+          }
+        }
+      }
+    }
+    // Filter GT7 replay downshift auto-blip throttle spikes during braking and
+    // reconstruct lagged replay brake-onset ramp from kinematic deceleration
+    // (only before peak braking >= 0.80 ahead, preserving trail-braking release).
+    const sanBrk = new Float64Array(nPts);
+    for (let i = 0; i < nPts; i += 1) {
+      sanBrk[i] = pts[i].brakeRef;
+    }
+    const decWin = Math.max(2, Math.round(4.0 / stepM));
+    const aheadBrkSteps = Math.round(35.0 / stepM);
+    for (let i = decWin; i < nPts - decWin; i += 1) {
+      const ds = pts[i + decWin].s - pts[i - decWin].s;
+      if (ds < 1.0) continue;
+      const v0 = pts[i - decWin].vRef;
+      const v1 = pts[i + decWin].vRef;
+      if (v1 >= v0 - 0.3) continue;
+      const dec = (v0 * v0 - v1 * v1) / (2 * ds);
+      if (dec <= 4.5) continue;
+      let maxBrakeAhead = pts[i].brakeRef;
+      const jEnd = Math.min(nPts - 1, i + aheadBrkSteps);
+      for (let j = i + 1; j <= jEnd; j += 1) {
+        if (pts[j].brakeRef > maxBrakeAhead) {
+          maxBrakeAhead = pts[j].brakeRef;
+        }
+      }
+      if (
+        (pts[i].brakeRef > 0.015 || maxBrakeAhead >= 0.35) &&
+        sanThr[i] > 0.02
+      ) {
+        sanThr[i] = 0;
+      }
+      if (
+        dec > 7.5 &&
+        v1 < v0 - 0.5 &&
+        pts[i].brakeRef < 0.85 &&
+        maxBrakeAhead >= 0.80 &&
+        sanThr[i] < 0.05
+      ) {
+        const inferredBrk = clamp(
+          (dec - 4.0) / Math.max(5.0, this.maxBrakeDecelMps2 - 4.0),
+          0,
+          1
+        );
+        if (inferredBrk > sanBrk[i]) {
+          sanBrk[i] = inferredBrk;
+        }
+      }
+    }
+    this.sanitizedThrottleRef = sanThr;
+    this.sanitizedBrakeRef = sanBrk;
+
+    // Proactive DualSense Steering-Ceiling Corner Planner:
+    // On high-speed corners (>=137 km/h) where the steering-wheel Demo sustains
+    // |steerRef| well above GT7's DualSense speed-sensitive |wheelRotation| ceiling,
+    // pre-plan a smooth inward apex line and a mild pre-apex speed trim (tapering
+    // back to 1.00 before corner exit) to avoid late exit-braking washout.
+    const proLat = new Float64Array(nPts);
+    const proSpd = new Float64Array(nPts);
+    proSpd.fill(1.0);
+    let zoneCount = 0;
+
+    const estDsCap = (vMps: number): number => {
+      const tbl: Array<[number, number]> = [
+        [0, 2.20],
+        [22.2, 1.80],
+        [30.6, 1.38],
+        [38.9, 1.15],
+        [44.4, 0.99],
+        [47.2, 0.88],
+        [52.8, 0.74],
+        [63.9, 0.65],
+        [81.5, 0.64],
+        [86.5, 0.59],
+        [120.0, 0.58],
+      ];
+      for (let k = 1; k < tbl.length; k += 1) {
+        if (vMps <= tbl[k][0]) {
+          const frac = (vMps - tbl[k - 1][0]) / (tbl[k][0] - tbl[k - 1][0]);
+          return tbl[k - 1][1] + frac * (tbl[k][1] - tbl[k - 1][1]);
+        }
+      }
+      return 0.65;
+    };
+
+    if (profile.hasSteeringField && nPts >= 40) {
+      interface DefZone {
+        i0: number;
+        i1: number;
+        dir: number;
+        maxDef: number;
+        integral: number;
+        maxCurv: number;
+        minV: number;
+        maxV: number;
+      }
+      const rawZones: DefZone[] = [];
+      let curZ: DefZone | null = null;
+      for (let i = 0; i < nPts; i += 1) {
+        const p = pts[i];
+        const def = Math.abs(p.steerRef) - estDsCap(p.vRef);
+        const dir = Math.sign(p.steerRef);
+        if (
+          p.vRef >= 38.0 &&
+          def > 0.18 &&
+          dir !== 0 &&
+          p.steerRef * p.curvature > 0
+        ) {
+          if (!curZ || curZ.dir !== dir) {
+            if (curZ) rawZones.push(curZ);
+            curZ = {
+              i0: i,
+              i1: i,
+              dir,
+              maxDef: def,
+              integral: def * stepM,
+              maxCurv: Math.abs(p.curvature),
+              minV: p.vRef,
+              maxV: p.vRef,
+            };
+          } else {
+            curZ.i1 = i;
+            curZ.integral += def * stepM;
+            if (def > curZ.maxDef) curZ.maxDef = def;
+            curZ.maxCurv = Math.max(curZ.maxCurv, Math.abs(p.curvature));
+            if (p.vRef < curZ.minV) curZ.minV = p.vRef;
+            if (p.vRef > curZ.maxV) curZ.maxV = p.vRef;
+          }
+        } else if (curZ) {
+          rawZones.push(curZ);
+          curZ = null;
+        }
+      }
+      if (curZ) rawZones.push(curZ);
+
+      const zones: DefZone[] = [];
+      for (const rz of rawZones) {
+        const prev = zones[zones.length - 1];
+        if (
+          prev &&
+          prev.dir === rz.dir &&
+          pts[rz.i0].s - pts[prev.i1].s <= 30.0
+        ) {
+          prev.i1 = rz.i1;
+          prev.integral += rz.integral;
+          prev.maxDef = Math.max(prev.maxDef, rz.maxDef);
+          prev.maxCurv = Math.max(prev.maxCurv, rz.maxCurv);
+          prev.minV = Math.min(prev.minV, rz.minV);
+          prev.maxV = Math.max(prev.maxV, rz.maxV);
+        } else {
+          zones.push({ ...rz });
+        }
+      }
+
+      const raisedCos = (t: number): number =>
+        0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
+
+      for (const z of zones) {
+        if (z.integral < 18.0 || z.maxDef < 0.42) continue;
+        zoneCount += 1;
+        const s0 = pts[z.i0].s;
+        const s1 = pts[z.i1].s;
+        const len = Math.max(20, s1 - s0);
+        const isHighSpeedSweeper = z.minV > 65.0;
+
+        const maxLatCap = isHighSpeedSweeper
+          ? 1.05
+          : z.maxCurv > 0.011
+          ? 0.75
+          : 0.95;
+        const latPeak =
+          z.dir * clamp(0.55 + (z.maxDef - 0.30) * 1.9, 0.55, maxLatCap);
+        const latStart =
+          s0 -
+          Math.min(125, Math.max(25, z.maxV * (isHighSpeedSweeper ? 1.15 : 0.35)));
+        const latHoldStart = s0 + (isHighSpeedSweeper ? 0.08 * len : 0.35 * len);
+        const latHoldEnd = s0 + (isHighSpeedSweeper ? 0.78 : 0.66) * len;
+        let latEnd = s1 + (isHighSpeedSweeper ? 120 : 45);
+        if (isHighSpeedSweeper) {
+          for (let k = z.i1; k < nPts && pts[k].s <= latEnd; k += 1) {
+            if (z.dir * pts[k].curvature < -0.0015) {
+              latEnd = Math.max(s1 + 15, pts[k].s - 10);
+              break;
+            }
+          }
+        }
+
+        const spdTrimPeak = isHighSpeedSweeper
+          ? clamp(0.022 + (z.maxDef - 0.30) * 0.03, 0.022, 0.030)
+          : clamp(0.004 + (z.maxDef - 0.30) * 0.02, 0.004, 0.012);
+        const spdStart = s0 - (isHighSpeedSweeper ? 45 : 25);
+        const spdHoldStart = s0;
+        const spdHoldEnd = s0 + (isHighSpeedSweeper ? 0.35 : 0.25) * len;
+        const spdEnd = s0 + (isHighSpeedSweeper ? 0.55 : 0.45) * len;
+
+        for (let i = 0; i < nPts; i += 1) {
+          const s = pts[i].s;
+          if (s >= latStart && s <= latEnd) {
+            let wLat = 0;
+            if (s < latHoldStart) {
+              wLat = raisedCos(
+                (s - latStart) / Math.max(1, latHoldStart - latStart)
+              );
+            } else if (s <= latHoldEnd) {
+              wLat = 1;
+            } else {
+              wLat =
+                1 -
+                raisedCos(
+                  (s - latHoldEnd) / Math.max(1, latEnd - latHoldEnd)
+                );
+            }
+            const candLat = latPeak * wLat;
+            if (Math.abs(candLat) > Math.abs(proLat[i])) {
+              proLat[i] = candLat;
+            }
+          }
+          if (spdTrimPeak > 0 && s >= spdStart && s <= spdEnd) {
+            let wSpd = 0;
+            if (s < spdHoldStart) {
+              wSpd = raisedCos(
+                (s - spdStart) / Math.max(1, spdHoldStart - spdStart)
+              );
+            } else if (s <= spdHoldEnd) {
+              wSpd = 1;
+            } else {
+              wSpd =
+                1 -
+                raisedCos(
+                  (s - spdHoldEnd) / Math.max(1, spdEnd - spdHoldEnd)
+                );
+            }
+            const candSpd = 1.0 - spdTrimPeak * wSpd;
+            if (candSpd < proSpd[i]) {
+              proSpd[i] = candSpd;
+            }
+          }
+        }
+      }
+    }
+    this.proactiveLatOffsetM = proLat;
+    this.proactiveSpeedScale = proSpd;
+    this.proactiveCeilingZoneCount = zoneCount;
+  }
+
+  getSanitizedSteerStats(): {
+    modifiedPoints: number;
+    totalPoints: number;
+    fittedYawSteerGain: number;
+  } {
+    return {
+      modifiedPoints: this.sanitizedSteerModifiedCount,
+      totalPoints: this.sanitizedSteerRef.length,
+      fittedYawSteerGain: this.fittedYawSteerGain,
+    };
+  }
+
+  private sampleSanitizedSteerAtS(s: number): number {
+    const n = this.sanitizedSteerRef.length;
+    if (n === 0) return 0;
+    const step = Math.max(0.1, this.profile.sampleStepM);
+    const fIdx = clamp(s / step, 0, n - 1);
+    const i0 = Math.floor(fIdx);
+    const i1 = Math.min(n - 1, i0 + 1);
+    const frac = fIdx - i0;
+    return (
+      this.sanitizedSteerRef[i0] +
+      (this.sanitizedSteerRef[i1] - this.sanitizedSteerRef[i0]) * frac
+    );
+  }
+
+  private sampleArrayAtS(
+    arr: Float64Array,
+    s: number,
+    fallback: number
+  ): number {
+    const n = arr.length;
+    if (n === 0) return fallback;
+    const step = Math.max(0.1, this.profile.sampleStepM);
+    const fIdx = clamp(s / step, 0, n - 1);
+    const i0 = Math.floor(fIdx);
+    const i1 = Math.min(n - 1, i0 + 1);
+    const frac = fIdx - i0;
+    return arr[i0] + (arr[i1] - arr[i0]) * frac;
+  }
+
+  getProactiveCeilingZoneCount(): number {
+    return this.proactiveCeilingZoneCount;
+  }
+
+  getMaxBrakeDecelMps2(): number {
+    return this.maxBrakeDecelMps2;
   }
 
   getEffectiveStartS(): number {
@@ -169,6 +749,9 @@ export class Gt7HybridController {
     this.lastIndexHint = 0;
     this.lastSteerCmd = 0;
     this.prevCmdHistory = [0, 0, 0];
+    this.wheelModelLagRad = 0;
+    this.wheelSlowResidualRad = 0;
+    this.lastStepMs = null;
     this.shiftButtonMask = 0;
     this.shiftHoldUntilMs = 0;
     this.shiftCooldownUntilMs = 0;
@@ -284,7 +867,9 @@ export class Gt7HybridController {
     this.lastIndexHint = proj.index;
 
     const trim = this.getTrimAtS(proj.s);
-    const effLateralError = proj.lateralError - trim.lateralOffsetM;
+    const proLatM = this.sampleArrayAtS(this.proactiveLatOffsetM, proj.s, 0);
+    const totalLatOffsetM = clamp(trim.lateralOffsetM + proLatM, -2.0, 2.0);
+    const effLateralError = proj.lateralError - totalLatOffsetM;
     const headingError = wrapAngleRad(headingPred - proj.refHeadingRad);
 
     // Lookahead samples for curvature, steering servo, target speed, and MLP features
@@ -338,7 +923,7 @@ export class Gt7HybridController {
     // DualSense stick leftX is inverted relative to +LEFT (negative leftX = LEFT).
     const lookaheadCurv =
       0.20 * proj.curvature + 0.45 * p5.curvature + 0.35 * p12.curvature;
-    const latLookaheadM = Math.min(10.0, frame.speedMps * 0.22);
+    const latLookaheadM = Math.min(18.0, frame.speedMps * 0.22);
     const eyPred = effLateralError + latLookaheadM * Math.sin(headingError);
     const headingTerm = -3.1 * headingError;
     const extraCrossTrack =
@@ -353,13 +938,27 @@ export class Gt7HybridController {
     const yawErr = frame.angVelY - desiredYawRate;
     const yawDampTerm = -0.38 * yawErr;
 
-    // Active oversteer stability: genuine oversteer spins faster than desiredYawRate
-    // in the same direction (never triggers on understeer where |angVelY| < |desiredYawRate|).
+    // Active oversteer stability: genuine oversteer spins faster than both
+    // desiredYawRate and demo yawRateRef in the same direction (never triggers
+    // on yaw≈0 understeer, opposite-sign lag, or clean corner-exit return).
+    const leadYawSameDir =
+      frame.angVelY * pLead.yawRateRef > 0 ? Math.abs(pLead.yawRateRef) : 0;
+    const p5YawSameDir =
+      frame.angVelY * p5.yawRateRef > 0 ? Math.abs(p5.yawRateRef) : 0;
+    const yawBaseline = Math.max(
+      Math.abs(desiredYawRate),
+      Math.abs(proj.yawRateRef),
+      leadYawSameDir,
+      p5YawSameDir
+    );
     const isOversteering =
       frame.speedMps > 8.0 &&
+      Math.abs(frame.angVelY) > 0.28 &&
       frame.angVelY * yawErr > 0 &&
-      Math.abs(yawErr) > 0.16;
-    const oversteerExcess = isOversteering ? Math.abs(yawErr) - 0.16 : 0;
+      Math.abs(frame.angVelY) > yawBaseline + 0.16;
+    const oversteerExcess = isOversteering
+      ? Math.abs(frame.angVelY) - yawBaseline - 0.16
+      : 0;
     const oversteerSign = isOversteering ? Math.sign(frame.angVelY) : 0;
     const yawOversteerTerm =
       -oversteerSign * clamp(oversteerExcess * 2.4, 0, 1.45);
@@ -369,9 +968,10 @@ export class Gt7HybridController {
       frame.speedMps > 8.0 &&
       frame.bodySlipRad !== undefined &&
       frame.bodySlipRad * frame.angVelY > 0 &&
-      Math.abs(frame.bodySlipRad) > 0.08
+      ((isOversteering && Math.abs(frame.bodySlipRad) > 0.13) ||
+        Math.abs(frame.bodySlipRad) > 0.18)
         ? -Math.sign(frame.bodySlipRad) *
-          clamp((Math.abs(frame.bodySlipRad) - 0.08) * 1.8, 0, 0.90)
+          clamp((Math.abs(frame.bodySlipRad) - 0.13) * 2.0, 0, 0.90)
         : 0;
 
     const stabilityBlend =
@@ -384,20 +984,144 @@ export class Gt7HybridController {
 
     let targetWheelRad: number | undefined;
     let steerDesired: number;
+    let antiCurbActive = false;
+
+    // Yaw-gated blend between raw Demo steerRef and physics-sanitized steerRef.
+    // Smoothly fades back to raw Demo steering whenever the car already has excess
+    // yaw into the turn or is oversteering, preserving countersteer response.
+    const rawLeadSteer = pLead.steerRef;
+    const sanLeadSteer = this.sampleSanitizedSteerAtS(sLead);
+    const sanDir = Math.sign(sanLeadSteer);
+    const excessCornerYaw =
+      sanDir !== 0
+        ? sanDir * frame.angVelY - Math.max(0, sanDir * proj.yawRateRef)
+        : 0;
+    const cornerBodySlip =
+      sanDir !== 0 && frame.bodySlipRad !== undefined
+        ? sanDir * frame.bodySlipRad
+        : 0;
+    const slipSanFade = clamp(1.0 - (cornerBodySlip - 0.10) / 0.10, 0, 1);
+    const sanFade =
+      oversteerExcess > 0
+        ? 0
+        : Math.min(
+            clamp(1.0 - (excessCornerYaw - 0.08) / 0.14, 0, 1),
+            slipSanFade
+          );
+    const effectiveLeadSteer =
+      rawLeadSteer + (sanLeadSteer - rawLeadSteer) * sanFade;
 
     if (this.profile.hasSteeringField && frame.wheelRotation !== undefined) {
-      // Anti-curb-cut guard: if car is already >0.55m to the INSIDE of the upcoming turn
-      // and predicted to stay inside, attenuate demo steering feedforward so we don't keep
-      // cutting over the inside curb or hitting inside walls without chopping apexes when drifting out.
-      let guardedLeadSteer = pLead.steerRef;
+      // Speed-aware anti-curb-cut guard: keep proven 0.55m threshold at <=180 km/h,
+      // widen smoothly to 1.00m at >=270 km/h and taper off when already drifting
+      // outward (unless deeply inside >=1.15m) so high-speed turn-in is never cut.
+      let guardedLeadSteer = effectiveLeadSteer;
+      const proInsideBonusM =
+        proLatM * effectiveLeadSteer > 0
+          ? Math.min(0.45, Math.abs(proLatM) * 0.5)
+          : 0;
+      const curbDeadzoneM =
+        0.55 +
+        clamp((frame.speedMps - 50.0) / 25.0, 0, 1) * 0.45 +
+        proInsideBonusM;
+      const leadDir = Math.sign(effectiveLeadSteer);
+      const leadMag = Math.abs(effectiveLeadSteer);
+      const inwardRateMps =
+        leadDir * frame.speedMps * Math.sin(headingError);
+      const inwardFloorMps =
+        -0.45 - clamp((Math.abs(effLateralError) - 0.85) * 0.55, 0, 0.70);
+      const curbThreat = clamp((inwardRateMps - inwardFloorMps) / 0.50, 0, 1);
+      // GT7 Packet-B wheelRotation (0x128) is a low-pass filtered cockpit wheel
+      // angle lagging real front-wheel yaw response by ~200-250ms on DualSense.
+      // Adding bounded derivative lead (tau * steeringAngularVelocity, tapered out
+      // above 165-216 km/h to preserve high-speed sweeper authority) restores phase
+      // margin on chicanes and tight corners.
+      let stepDt = 1 / 60;
+      if (this.lastStepMs === null) {
+        this.wheelModelLagRad = frame.wheelRotation;
+        this.wheelSlowResidualRad = 0;
+      } else {
+        stepDt = clamp(
+          (frame.receivedAtMs - this.lastStepMs) / 1000,
+          0.005,
+          0.05
+        );
+      }
+      this.lastStepMs = frame.receivedAtMs;
+
+      // Smith Predictor / Lag-Compensated DualSense Steering Servo:
+      // On DualSense, GT7 Packet-B wheelRotation (0x128) is heavily low-pass
+      // filtered (tau ~ 0.40-0.72s) relative to real front-wheel yaw response
+      // (~0.10s), causing >1s opposite-sign lag on chicane reversals (T1, Roggia,
+      // Ascari). Tracking our own lagged wheel model wLag alongside wRot cancels
+      // the reversal lag tail while wheelSlowResidualRad preserves DC accuracy
+      // across cars, lock scales, and high-speed ceilings.
+      const wModelMax = estimateDualSenseMaxWheelRad(frame.speedMps);
+      const prevAppliedU = this.config.invertSteering
+        ? this.prevCmdHistory[2]
+        : -this.prevCmdHistory[2];
+      const wModelInput =
+        wModelMax *
+        Math.sign(prevAppliedU) *
+        Math.pow(Math.abs(prevAppliedU), 1.15);
+      const tauModel = clamp(0.72 - 0.32 * Math.abs(prevAppliedU), 0.35, 0.80);
+      this.wheelModelLagRad +=
+        (wModelInput - this.wheelModelLagRad) *
+        (1 - Math.exp(-stepDt / tauModel));
+      const rawResidual = frame.wheelRotation - this.wheelModelLagRad;
+      this.wheelSlowResidualRad +=
+        (rawResidual - this.wheelSlowResidualRad) *
+        (1 - Math.exp(-stepDt / 0.35));
+      const wSlowResidual = clamp(this.wheelSlowResidualRad, -1.2, 1.2);
+      // Full Smith Predictor below 194 km/h (54 m/s: covers low/mid chicanes plus
+      // high-speed S-bends like Tokyo S-4 s=5505..5665m), blending to legacy by 223 km/h.
+      const smithWeight = clamp((62.0 - frame.speedMps) / 8.0, 0, 1);
+
+      const wRateLeadScale = clamp((60.0 - frame.speedMps) / 14.0, 0, 1);
+      const wRateLead =
+        frame.steeringAngularVelocity !== undefined && wRateLeadScale > 0
+          ? clamp(
+              frame.steeringAngularVelocity * 0.16 * wRateLeadScale,
+              -0.95,
+              0.95
+            )
+          : 0;
+      const legacyEffectiveWheelRot = frame.wheelRotation + wRateLead;
+      const smithEffectiveWheelRot = wModelInput + wSlowResidual;
+      const effectiveWheelRot =
+        legacyEffectiveWheelRot +
+        (smithEffectiveWheelRot - legacyEffectiveWheelRot) * smithWeight;
+      const wheelIntoTurn = leadDir * effectiveWheelRot;
+      const wheelProgress = leadMag > 0.25 ? wheelIntoTurn / leadMag : 0;
+      const curvAligned = clamp(
+        (leadDir * proj.curvature - 0.001) / 0.003,
+        0,
+        1
+      );
+      const latInsideScale = clamp(
+        (Math.abs(effLateralError) - 0.50) / 0.25,
+        0,
+        1
+      );
+      const wheelInTurnScale =
+        curvAligned *
+        latInsideScale *
+        clamp((wheelProgress - 0.35) / 0.25, 0, 1) *
+        clamp((wheelIntoTurn - 0.25) / 0.25, 0, 1);
+      const effectiveCurbThreat = curbThreat * wheelInTurnScale;
       if (
-        effLateralError * pLead.steerRef > 0 &&
-        eyPred * pLead.steerRef > 0 &&
-        Math.abs(eyPred) > 0.55
+        effectiveCurbThreat > 0 &&
+        effLateralError * effectiveLeadSteer > 0 &&
+        eyPred * effectiveLeadSteer > 0 &&
+        Math.abs(eyPred) > curbDeadzoneM
       ) {
-        const insideExcess = Math.abs(eyPred) - 0.55;
-        const insideScale = clamp(1.0 - insideExcess / 1.25, 0.20, 1.0);
-        guardedLeadSteer = pLead.steerRef * insideScale;
+        const insideExcess = Math.abs(eyPred) - curbDeadzoneM;
+        const minCurbScale =
+          0.20 + clamp((Math.abs(proj.curvature) - 0.018) / 0.018, 0, 1) * 0.42;
+        const rawScale = clamp(1.0 - insideExcess / 1.25, minCurbScale, 1.0);
+        const insideScale = 1.0 - (1.0 - rawScale) * effectiveCurbThreat;
+        guardedLeadSteer = effectiveLeadSteer * insideScale;
+        antiCurbActive = true;
       }
       if (oversteerExcess > 0.04) {
         guardedLeadSteer *= stabilityBlend;
@@ -405,28 +1129,39 @@ export class Gt7HybridController {
 
       // Closed-loop inner steering-wheel angle servo overcomes GT7 DualSense speed damping
       // without double-counting demo feedforward.
-      const correction =
-        headingTerm +
-        crossTrackTerm * stabilityBlend +
-        yawDampTerm +
-        yawOversteerTerm +
-        bodySlipTerm;
-      let wheelCorrection = 1.40 * correction;
-      if (oversteerExcess === 0 && bodySlipTerm === 0) {
-        const maxWheelDelta = clamp(
-          1.25 - (frame.speedMps - 18) * 0.04,
-          0.55,
-          1.25
-        );
-        wheelCorrection = clamp(wheelCorrection, -maxWheelDelta, maxWheelDelta);
-      }
+      const baseCorrection =
+        headingTerm + crossTrackTerm * stabilityBlend + yawDampTerm;
+      const countersteerCorrection = yawOversteerTerm + bodySlipTerm;
+      const correction = baseCorrection + countersteerCorrection;
+      const maxWheelDelta = clamp(
+        1.30 - (frame.speedMps - 18) * 0.025,
+        0.85,
+        1.30
+      );
+      const rawBaseWheelCorr = 1.40 * baseCorrection;
+      const isUnwindingLead =
+        Math.abs(guardedLeadSteer) > maxWheelDelta &&
+        rawBaseWheelCorr * guardedLeadSteer < 0;
+      const effMaxWheelDelta = isUnwindingLead
+        ? Math.max(maxWheelDelta, Math.abs(guardedLeadSteer) + 0.35)
+        : maxWheelDelta;
+      const wheelCorrection =
+        clamp(rawBaseWheelCorr, -effMaxWheelDelta, effMaxWheelDelta) +
+        1.40 * countersteerCorrection;
       targetWheelRad = guardedLeadSteer + wheelCorrection;
-      const wheelServoTerm = 2.20 * (targetWheelRad - frame.wheelRotation);
-      const ffSteer =
-        clamp(guardedLeadSteer / 1.15, -1, 1) * 0.76 * speedAuthority;
-      steerDesired =
-        (ffSteer + 0.70 * correction + wheelServoTerm + deltaSteerMlp) *
-        this.config.steeringGain;
+
+      const uLegacy =
+        clamp(guardedLeadSteer / 1.15, -1, 1) * 0.76 * speedAuthority +
+        0.70 * correction +
+        2.20 * (targetWheelRad - legacyEffectiveWheelRot);
+      // Unbiased Implicit Smith Predictor: solves W_model(v)*u + wSlowResidual = targetWheelRad
+      // directly with zero reversal lag and zero algebraic 60Hz chatter.
+      const wSmithDesired = targetWheelRad - wSlowResidual;
+      const uSmith =
+        (wSmithDesired + 0.35 * correction) / Math.max(0.55, wModelMax);
+
+      const uBlended = uLegacy + (uSmith - uLegacy) * smithWeight;
+      steerDesired = (uBlended + deltaSteerMlp) * this.config.steeringGain;
     } else {
       const ffSteer = lookaheadCurv * 44.0;
       steerDesired =
@@ -459,12 +1194,15 @@ export class Gt7HybridController {
     this.prevCmdHistory = [steerCmd, this.prevCmdHistory[0], this.prevCmdHistory[1]];
 
     // E. Longitudinal Control: physics lookahead braking envelope + demo prior
+    const proSpdNow = this.sampleArrayAtS(this.proactiveSpeedScale, proj.s, 1.0);
     const effSpeedScale = clamp(
-      this.config.speedScale + trim.speedScaleDelta,
+      (this.config.speedScale + trim.speedScaleDelta) * proSpdNow,
       0.55,
       1.25
     );
     let vTarget = proj.vRef * effSpeedScale;
+    const brakeRampLagM =
+      frame.brake < 0.25 ? frame.speedMps * (dt + 0.055) : 0;
 
     for (let d = 5; d <= 110; d += 5) {
       if (proj.s < this.effectiveFinishS && proj.s + d > this.effectiveFinishS) {
@@ -473,15 +1211,20 @@ export class Gt7HybridController {
       const sampleS = Math.min(proj.s + d, this.effectiveFinishS);
       const sample = sampleAtS(this.profile, sampleS);
       const sampleTrim = this.getTrimAtS(sampleS);
+      const sampleProSpd = this.sampleArrayAtS(
+        this.proactiveSpeedScale,
+        sampleS,
+        1.0
+      );
       const sampleScale = clamp(
-        this.config.speedScale + sampleTrim.speedScaleDelta,
+        (this.config.speedScale + sampleTrim.speedScaleDelta) * sampleProSpd,
         0.55,
         1.25
       );
       const vAhead = sample.vRef * sampleScale;
-      const effectiveDist = Math.max(0, d - trim.brakeAdvanceM);
+      const effectiveDist = Math.max(0, d - trim.brakeAdvanceM - brakeRampLagM);
       const vMaxAllowed = Math.sqrt(
-        Math.max(0, vAhead * vAhead + 2 * MAX_BRAKE_DECEL_MPS2 * effectiveDist)
+        Math.max(0, vAhead * vAhead + 2 * this.maxBrakeDecelMps2 * effectiveDist)
       );
       if (vMaxAllowed < vTarget) {
         vTarget = vMaxAllowed;
@@ -502,7 +1245,17 @@ export class Gt7HybridController {
       brakeCmd = 0;
     } else {
       const speedErr = vTarget - frame.speedMps;
-      const demoPrior = pPedal.throttleRef - pPedal.brakeRef;
+      const sanThrPedal = this.sampleArrayAtS(
+        this.sanitizedThrottleRef,
+        sPedal,
+        pPedal.throttleRef
+      );
+      const sanBrkPedal = this.sampleArrayAtS(
+        this.sanitizedBrakeRef,
+        sPedal,
+        pPedal.brakeRef
+      );
+      const demoPrior = sanThrPedal - sanBrkPedal;
       const rawPedal = 0.48 * speedErr + 1.0 * demoPrior + deltaPedalMlp;
 
       if (rawPedal >= 0.02) {
@@ -517,21 +1270,35 @@ export class Gt7HybridController {
         brakeCmd = 0;
       }
 
+      const flatStraight =
+        sanThrPedal >= 0.95 &&
+        sanBrkPedal < 0.02 &&
+        Math.abs(lookaheadCurv) < 0.0030 &&
+        proSpdNow >= 0.995 &&
+        this.config.speedScale >= 0.98 &&
+        trim.speedScaleDelta > -0.04 &&
+        vTarget >= proj.vRef * effSpeedScale - 0.5 &&
+        Math.abs(effLateralError) < 1.2 &&
+        Math.abs(stickX) < 0.65;
       if (
-        pPedal.throttleRef >= 0.92 &&
-        pPedal.brakeRef < 0.05 &&
-        effSpeedScale >= 0.98 &&
-        speedErr >= -0.4 &&
-        Math.abs(effLateralError) < 1.0 &&
-        Math.abs(stickX) < 0.85
+        flatStraight ||
+        (sanThrPedal >= 0.92 &&
+          sanBrkPedal < 0.05 &&
+          (effSpeedScale >= 0.98 ||
+            (Math.abs(lookaheadCurv) < 0.0035 &&
+              proSpdNow >= 0.995 &&
+              effSpeedScale >= 0.95)) &&
+          speedErr >= -0.4 &&
+          Math.abs(effLateralError) < 1.0 &&
+          Math.abs(stickX) < 0.85)
       ) {
         throttleCmd = 1.0;
         brakeCmd = 0;
       }
 
-      if (pPedal.brakeRef > 0.2 && frame.speedMps >= vTarget - 0.8) {
+      if (sanBrkPedal > 0.2 && frame.speedMps >= vTarget - 0.8) {
         throttleCmd = 0;
-        brakeCmd = Math.max(brakeCmd, clamp(pPedal.brakeRef * 0.88, 0, 1));
+        brakeCmd = Math.max(brakeCmd, clamp(sanBrkPedal * 0.88, 0, 1));
       }
     }
 
@@ -541,40 +1308,163 @@ export class Gt7HybridController {
     const turnSign =
       Math.abs(lookaheadCurv) > 0.0018
         ? Math.sign(lookaheadCurv)
-        : Math.abs(pLead.steerRef) > 0.15
-        ? Math.sign(pLead.steerRef)
+        : Math.abs(effectiveLeadSteer) > 0.15
+        ? Math.sign(effectiveLeadSteer)
         : 0;
 
+    let wideLiftActive = false;
+    let saveBrakeActive = false;
+    let softTcsActive = false;
+    let oversteerFeatherActive = false;
+    let softAbsActive = false;
+
     if (turnSign !== 0 && frame.speedMps > 12.0) {
-      const outwardErrM = -turnSign * effLateralError;
-      const outwardRateMps =
-        -turnSign * frame.speedMps * Math.sin(headingError);
+      const inProactiveZone = proLatM * turnSign > 0;
+      const wallLatErr = inProactiveZone
+        ? proj.lateralError - trim.lateralOffsetM
+        : effLateralError;
+      const wallOutwardErrM = -turnSign * wallLatErr;
+      // Banking-unbiased instantaneous velocity heading error (eliminates ~0.43deg
+      // false outward bias caused by body-frame angVelY < v*curv on banked turns).
+      const trueVelEp = wrapAngleRad(
+        frame.headingRad -
+          (proj.refHeadingRad - proj.curvature * frame.speedMps * dt)
+      );
+      const velOutwardRateMps =
+        -turnSign * frame.speedMps * Math.sin(trueVelEp);
+      const outwardErrM = wallOutwardErrM;
+      const outwardRateMps = inProactiveZone
+        ? velOutwardRateMps
+        : -turnSign * frame.speedMps * Math.sin(headingError);
       const outwardPredM = outwardErrM + 0.35 * outwardRateMps;
       const steerSaturated = Math.abs(stickX) >= 0.88;
 
-      if (outwardPredM > 1.35 && (steerSaturated || outwardErrM > 1.55)) {
-        const wideSeverity = clamp((outwardPredM - 1.35) / 1.8, 0, 1);
+      const wheelDeficitRad =
+        targetWheelRad !== undefined && frame.wheelRotation !== undefined
+          ? Math.sign(targetWheelRad) * (targetWheelRad - frame.wheelRotation)
+          : 0;
+      const isCornerExitOpening =
+        Math.abs(p45.curvature) < Math.abs(proj.curvature) * 0.885 ||
+        Math.abs(p25.steerRef) < Math.abs(pLead.steerRef) * 0.82;
+      const isUltraHighSpeed = frame.speedMps >= 65.0;
+
+      // Universal DualSense Rotation-Before-Throttle Guard (mid-corner 137..234 km/h):
+      // When steering is hard-capped mid-corner (not yet opening onto exit straight),
+      // smoothly modulate throttle down (ZERO brake) to keep front-axle weight transfer
+      // until rotation aligns with the exit tangent, then unleash full throttle.
+      if (
+        frame.speedMps > 38.0 &&
+        !isUltraHighSpeed &&
+        proLatM * turnSign > 0.25 &&
+        !isCornerExitOpening &&
+        steerSaturated &&
+        wheelDeficitRad > 0.28 &&
+        throttleCmd > 0.15 &&
+        brakeCmd < 0.05
+      ) {
+        if (velOutwardRateMps > -0.90) {
+          const rotSev = clamp((velOutwardRateMps + 0.90) / 0.95, 0, 1);
+          const rotMaxThr = clamp(1.0 - rotSev, 0.0, 1.0);
+          if (throttleCmd > rotMaxThr) {
+            wideLiftActive = true;
+          }
+          throttleCmd = Math.min(throttleCmd, rotMaxThr);
+        }
+      }
+
+      // High-speed DualSense steering-ceiling guard (>137 km/h):
+      if (
+        frame.speedMps > 38.0 &&
+        steerSaturated &&
+        wheelDeficitRad > 0.22 &&
+        velOutwardRateMps > 0.25
+      ) {
+        const predHorizon = isUltraHighSpeed ? 0.50 : 0.45;
+        const ceilPredM = wallOutwardErrM + predHorizon * velOutwardRateMps;
+        const liftPredThresh = isUltraHighSpeed
+          ? 0.72
+          : isCornerExitOpening
+          ? 1.85
+          : 1.05;
+        const liftErrMin = isUltraHighSpeed
+          ? 0.05
+          : isCornerExitOpening
+          ? 0.90
+          : 0.25;
+        const brakePredThresh = isUltraHighSpeed
+          ? 1.35
+          : isCornerExitOpening
+          ? 2.85
+          : 1.75;
+        const brakeErrMin = isUltraHighSpeed
+          ? 0.45
+          : isCornerExitOpening
+          ? 2.00
+          : 0.85;
+        if (ceilPredM > liftPredThresh && wallOutwardErrM > liftErrMin) {
+          const ceilSev = clamp((ceilPredM - liftPredThresh) / 1.15, 0, 1);
+          const minThrFloor =
+            isCornerExitOpening && wallOutwardErrM < 1.90 ? 0.45 : 0.0;
+          const ceilMaxThrottle = clamp(1.0 - ceilSev, minThrFloor, 1.0);
+          if (throttleCmd > ceilMaxThrottle) {
+            wideLiftActive = true;
+          }
+          throttleCmd = Math.min(throttleCmd, ceilMaxThrottle);
+          if (
+            oversteerExcess <= 0.10 &&
+            ceilPredM > brakePredThresh &&
+            wallOutwardErrM > brakeErrMin &&
+            velOutwardRateMps > 0.45
+          ) {
+            const ceilBrake = clamp((ceilPredM - brakePredThresh) * 0.25, 0, 0.35);
+            throttleCmd = 0;
+            brakeCmd = Math.max(brakeCmd, ceilBrake);
+            saveBrakeActive = true;
+          }
+        }
+      }
+
+      const stdLiftThresh =
+        isCornerExitOpening && inProactiveZone ? 1.95 : 1.35;
+      const stdBrkPredThresh =
+        isCornerExitOpening && inProactiveZone ? 2.95 : 2.35;
+      const stdBrkErrThresh =
+        isCornerExitOpening && inProactiveZone ? 2.30 : 1.85;
+      if (
+        outwardPredM > stdLiftThresh &&
+        (steerSaturated || outwardErrM > stdLiftThresh + 0.20)
+      ) {
+        const wideSeverity = clamp((outwardPredM - stdLiftThresh) / 1.8, 0, 1);
         const satBoost = steerSaturated ? 1.15 : 0.75;
         const liftFactor = clamp(wideSeverity * satBoost, 0, 1);
         const minFloor =
-          outwardErrM > 2.2 && outwardRateMps > 0.45 ? 0.0 : 0.25;
+          outwardErrM > stdBrkErrThresh + 0.35 && outwardRateMps > 0.45
+            ? 0.0
+            : inProactiveZone
+            ? 0.30
+            : 0.25;
         const maxThrottle = clamp(1.0 - liftFactor * 0.85, minFloor, 1.0);
+        if (throttleCmd > maxThrottle) {
+          wideLiftActive = true;
+        }
         throttleCmd = Math.min(throttleCmd, maxThrottle);
 
         if (
           oversteerExcess <= 0.10 &&
-          outwardPredM > 2.35 &&
+          outwardPredM > stdBrkPredThresh &&
           steerSaturated &&
-          outwardErrM > 1.85 &&
+          outwardErrM > stdBrkErrThresh &&
           outwardRateMps > 0.35
         ) {
           const saveBrake = clamp(
-            (outwardPredM - 2.35) * 0.28 + Math.max(0, outwardRateMps) * 0.08,
+            (outwardPredM - stdBrkPredThresh) * 0.28 +
+              Math.max(0, outwardRateMps) * 0.08,
             0,
             0.55
           );
           throttleCmd = 0;
           brakeCmd = Math.max(brakeCmd, saveBrake);
+          saveBrakeActive = true;
         }
       }
     } else if (
@@ -585,15 +1475,30 @@ export class Gt7HybridController {
       // Off-line drift guard on low-curvature exits
       const excess = clamp((Math.abs(effLateralError) - 1.8) / 2.0, 0, 1);
       const minFloor = oversteerExcess > 0.10 ? 0.2 : 0.1;
-      throttleCmd = Math.min(throttleCmd, clamp(1.0 - excess * 0.85, minFloor, 1.0));
+      const maxThrottle = clamp(1.0 - excess * 0.85, minFloor, 1.0);
+      if (throttleCmd > maxThrottle) {
+        wideLiftActive = true;
+      }
+      throttleCmd = Math.min(throttleCmd, maxThrottle);
     }
 
-    // Curvature-aware soft wheel-slip TCS (friction circle + wet wheelspin cut)
+    // Dry-friendly two-stage soft wheel-slip TCS: preserves dry corner-exit traction
+    // at 0.07-0.09 slip while still cutting wet wheelspin (>0.13) decisively.
+    const hairpinTighten =
+      Math.abs(lookaheadCurv) > 0.015 || isOversteering
+        ? Math.min(
+            0.015,
+            Math.abs(lookaheadCurv) * 0.5 + (isOversteering ? 0.01 : 0)
+          )
+        : 0;
+    const straightRelax =
+      !isOversteering && Math.abs(frame.bodySlipRad ?? 0) < 0.08
+        ? clamp((0.006 - Math.abs(lookaheadCurv)) / 0.003, 0, 1) * 0.03
+        : 0;
     const effTcsThresh = clamp(
-      this.config.tcsSlipThreshold -
-        Math.min(0.03, Math.abs(lookaheadCurv) * 2.0),
-      0.05,
-      this.config.tcsSlipThreshold
+      this.config.tcsSlipThreshold - hairpinTighten + straightRelax,
+      0.075,
+      Math.min(0.125, this.config.tcsSlipThreshold + 0.03)
     );
     if (
       frame.speedMps > 3.0 &&
@@ -601,26 +1506,50 @@ export class Gt7HybridController {
       frame.wheelSlipRear > effTcsThresh
     ) {
       const excess = frame.wheelSlipRear - effTcsThresh;
-      throttleCmd *= clamp(1.0 - excess * 5.2, 0.08, 1.0);
+      const cut =
+        excess <= 0.05
+          ? excess * 2.4
+          : 0.05 * 2.4 + (excess - 0.05) * 5.8;
+      throttleCmd *= clamp(1.0 - cut, 0.08, 1.0);
+      softTcsActive = true;
     }
 
     // Smooth oversteer throttle feathering (settles rear without lift-off snap)
-    if (oversteerExcess > 0.12 && throttleCmd > 0.25) {
-      throttleCmd = Math.min(
-        throttleCmd,
-        clamp(1.0 - oversteerExcess * 1.8, 0.25, 1.0)
-      );
+    const slipOversteerExcess =
+      frame.bodySlipRad !== undefined &&
+      frame.bodySlipRad * frame.angVelY > 0 &&
+      Math.abs(frame.bodySlipRad) > 0.17
+        ? Math.abs(frame.bodySlipRad) - 0.17
+        : 0;
+    const effOvFeather = Math.max(oversteerExcess, slipOversteerExcess * 1.6);
+    if (effOvFeather > 0.12 && throttleCmd > 0.25) {
+      const maxOvThrottle = clamp(1.0 - effOvFeather * 1.8, 0.25, 1.0);
+      if (throttleCmd > maxOvThrottle) {
+        oversteerFeatherActive = true;
+      }
+      throttleCmd = Math.min(throttleCmd, maxOvThrottle);
     }
 
-    // Soft wheel-lock ABS
+    // Soft wheel-lock ABS (respect GT7 built-in ABS peak slip up to 0.26)
+    const effAbsThresh = Math.max(0.26, this.config.absSlipThreshold);
     if (
       frame.speedMps > 5.0 &&
       brakeCmd > 0.1 &&
-      frame.wheelSlipFront < -this.config.absSlipThreshold
+      frame.wheelSlipFront < -effAbsThresh
     ) {
-      const excess = -frame.wheelSlipFront - this.config.absSlipThreshold;
+      const excess = -frame.wheelSlipFront - effAbsThresh;
       brakeCmd *= clamp(1.0 - excess * 2.5, 0.35, 1.0);
+      softAbsActive = true;
     }
+
+    let guardFlags = "";
+    if (antiCurbActive) guardFlags += "C";
+    if (isOversteering || oversteerFeatherActive) guardFlags += "O";
+    if (bodySlipTerm !== 0) guardFlags += "B";
+    if (wideLiftActive) guardFlags += "W";
+    if (saveBrakeActive) guardFlags += "S";
+    if (softTcsActive) guardFlags += "T";
+    if (softAbsActive) guardFlags += "A";
 
     // F. Automatic MT Shifting
     const now = frame.receivedAtMs;
@@ -670,10 +1599,31 @@ export class Gt7HybridController {
           frame.minAlertRpm > 2000
             ? frame.minAlertRpm * 0.98
             : this.profile.estimatedShiftRpm;
-        const needRpmUpshift = frame.rpm >= shiftRpm && throttleCmd > 0.2;
+        const demoHoldsCurrentGear =
+          this.demoHasGearShifts &&
+          proj.gearRef >= 1 &&
+          frame.currentGear === proj.gearRef &&
+          !frame.flags.revLimiter;
+        const demoShiftTargetRpm =
+          this.profile.estimatedShiftRpm > 2000
+            ? this.profile.estimatedShiftRpm
+            : shiftRpm;
+        const safeDemoShiftRpm =
+          frame.maxAlertRpm > shiftRpm
+            ? Math.min(
+                frame.maxAlertRpm * 0.96,
+                Math.max(shiftRpm, demoShiftTargetRpm * 0.96)
+              )
+            : Math.max(shiftRpm, demoShiftTargetRpm * 0.96);
+        const rpmUpshiftThresh = demoHoldsCurrentGear
+          ? frame.maxAlertRpm > shiftRpm
+            ? Math.min(frame.maxAlertRpm * 0.96, shiftRpm * 1.07)
+            : shiftRpm * 1.04
+          : Math.max(shiftRpm, safeDemoShiftRpm);
+        const needRpmUpshift = frame.rpm >= rpmUpshiftThresh && throttleCmd > 0.2;
         const needDemoUpshift =
           proj.gearRef > frame.currentGear &&
-          frame.rpm >= shiftRpm * 0.88 &&
+          frame.rpm >= safeDemoShiftRpm &&
           throttleCmd > 0.2;
         if (
           frame.currentGear >= 1 &&
@@ -740,11 +1690,13 @@ export class Gt7HybridController {
         deltaPedalMlp,
         wheelRotation: frame.wheelRotation,
         targetWheelRad,
+        wheelRate: frame.steeringAngularVelocity,
         yawRate: frame.angVelY,
         bodySlipDeg:
           frame.bodySlipRad !== undefined
             ? (frame.bodySlipRad * 180) / Math.PI
             : undefined,
+        guardFlags,
         shiftAction,
         shiftNoEffectWarning: this.shiftNoEffectWarning,
         measuredLatencyMs: latStats.avgMs,

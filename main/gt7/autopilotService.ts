@@ -14,6 +14,7 @@ import {
   loadOptimizerCheckpoint,
   OnlineGoldOptimizer,
   saveOptimizerCheckpoint,
+  SEGMENT_LENGTH_M,
 } from "./residualMlp";
 import { formatFlagsHex } from "./telemetryParser";
 import {
@@ -22,6 +23,7 @@ import {
   listTrackProfiles,
   loadTrackProfile,
   repairLeadingTeleportProfile,
+  sampleAtS,
   saveTrackProfile,
 } from "./trajectory";
 import { Gt7UdpClient } from "./udpClient";
@@ -48,6 +50,7 @@ const COUNTDOWN_DIAG_WINDOW_MS = 5000;
 const COUNTDOWN_DIAG_INTERVAL_MS = 200;
 const THROTTLE_CUT_NEUTRAL_MS = 150;
 const THROTTLE_CUT_SUSTAIN_MS = 450;
+const AUTO_DRIVE_TAKEOVER_SUSTAIN_MS = 1200;
 const FINISH_CUT_SUSTAIN_MS = 180;
 const REACTIVE_RETRY_TICK_MS = 350;
 const REACTIVE_RETRY_MAX_PULSES = 8;
@@ -96,12 +99,25 @@ export class Gt7AutopilotService {
   private offTrackSinceMs: number | null = null;
   private stuckSinceMs: number | null = null;
   private throttleCutSinceMs: number | null = null;
+  private autoDriveTakeoverSinceMs: number | null = null;
   private preCutProgressM: number | null = null;
   private preCutLateralErrorM: number | null = null;
   private preCutCurvature: number | null = null;
   private finishCutSinceMs: number | null = null;
   private troubleStartProgressM: number | null = null;
   private troubleRecoveredSinceM: number | null = null;
+  private troublePeakLatM: number | null = null;
+  private troubleCurvature: number | null = null;
+  private recentDriveTrace: Array<{
+    receivedAtMs: number;
+    s: number;
+    vMps: number;
+    ey: number;
+    epDeg: number;
+    curv: number;
+    brakeCmd: number;
+    brakeRaw: number;
+  }> = [];
   private lastTraceLogAtMs = 0;
   private lastStatusPushAtMs = 0;
   private retryTimers: NodeJS.Timeout[] = [];
@@ -711,12 +727,16 @@ export class Gt7AutopilotService {
     this.offTrackSinceMs = null;
     this.stuckSinceMs = null;
     this.throttleCutSinceMs = null;
+    this.autoDriveTakeoverSinceMs = null;
     this.preCutProgressM = null;
     this.preCutLateralErrorM = null;
     this.preCutCurvature = null;
     this.finishCutSinceMs = null;
     this.troubleStartProgressM = null;
     this.troubleRecoveredSinceM = null;
+    this.troublePeakLatM = null;
+    this.troubleCurvature = null;
+    this.recentDriveTrace = [];
     this.shiftNoEffectLogged = false;
   }
 
@@ -852,6 +872,19 @@ export class Gt7AutopilotService {
           }
         );
         this.pushStatus(true);
+      } else if (
+        this.resetSawLoading &&
+        activeOnTrack &&
+        !this.activeProfile.isStandingStart &&
+        startPt.throttleRef > 0.8 &&
+        frame.speedMps > 5.0 &&
+        sSigned > -120.0 &&
+        sSigned < -4.0 &&
+        latStart < 15.0
+      ) {
+        const preLaunch = neutralControllerOutput();
+        preLaunch.r2State = 255;
+        this.sendController(preLaunch);
       }
       return;
     }
@@ -896,9 +929,10 @@ export class Gt7AutopilotService {
       this.maxProgressM > 20 &&
       prevProgressRatio < 0.85 &&
       this.phase === "driving" &&
-      this.lastCmdThrottle > 0.6 &&
       frame.throttleRaw < 15 &&
-      frame.brakeRaw < 15;
+      frame.brakeRaw < 15 &&
+      (this.lastCmdThrottle > 0.6 ||
+        (this.throttleCutSinceMs !== null && this.lastCmdBrake < 0.15));
 
     if (midRunInputCut) {
       if (this.throttleCutSinceMs === null) {
@@ -914,9 +948,36 @@ export class Gt7AutopilotService {
       }
     } else {
       this.throttleCutSinceMs = null;
-      this.preCutProgressM = null;
-      this.preCutLateralErrorM = null;
-      this.preCutCurvature = null;
+      if (this.autoDriveTakeoverSinceMs === null) {
+        this.preCutProgressM = null;
+        this.preCutLateralErrorM = null;
+        this.preCutCurvature = null;
+      }
+    }
+
+    const gt7AutoDriveTakeover =
+      this.maxProgressM > 20 &&
+      prevProgressRatio < 0.85 &&
+      this.phase === "driving" &&
+      frame.flags.inGear &&
+      this.lastCmdThrottle > 0.75 &&
+      this.lastCmdBrake < 0.05 &&
+      frame.brakeRaw < 15 &&
+      frame.throttleRaw < 145 &&
+      this.lastCmdThrottle * 255 - frame.throttleRaw > 95 &&
+      debug.vTargetMps - frame.speedMps > 5.0;
+
+    if (gt7AutoDriveTakeover) {
+      if (this.autoDriveTakeoverSinceMs === null) {
+        this.autoDriveTakeoverSinceMs = now;
+        if (this.preCutProgressM === null) {
+          this.preCutProgressM = debug.s;
+          this.preCutLateralErrorM = debug.lateralErrorM;
+          this.preCutCurvature = debug.curvature;
+        }
+      }
+    } else {
+      this.autoDriveTakeoverSinceMs = null;
     }
 
     this.sendController(output);
@@ -960,10 +1021,15 @@ export class Gt7AutopilotService {
           : 0;
       this.attemptTimerStarted = true;
       this.attemptStartMs = now - overshootSec * 1000;
+      const sanStats = this.controller.getSanitizedSteerStats();
       this.logger.info("auto-gold", "Attempt timer started at effective start gate", {
         s: Number(debug.s.toFixed(2)),
         effStartS: Number(effStartS.toFixed(1)),
         effFinishS: Number(effFinishS.toFixed(1)),
+        maxBrakeDecel: Number(this.controller.getMaxBrakeDecelMps2().toFixed(2)),
+        sanSteerPts: sanStats.modifiedPoints,
+        kYaw: Number(sanStats.fittedYawSteerGain.toFixed(2)),
+        ceilZones: this.controller.getProactiveCeilingZoneCount(),
         speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
       });
     }
@@ -981,17 +1047,64 @@ export class Gt7AutopilotService {
       this.sumSqSpeedErr += spdErr * spdErr;
       this.sampleCountRun += 1;
 
-      if (absLat > 1.4) {
+      this.recentDriveTrace.push({
+        receivedAtMs: now,
+        s: debug.s,
+        vMps: frame.speedMps,
+        ey: debug.lateralErrorM,
+        epDeg: this.lastHeadingErrorDeg,
+        curv: debug.curvature,
+        brakeCmd: debug.brakeCmd,
+        brakeRaw: frame.brakeRaw,
+      });
+      if (this.recentDriveTrace.length > 95) {
+        this.recentDriveTrace.shift();
+      }
+
+      const turnDir =
+        Math.abs(debug.curvature) > 0.0018 ? Math.sign(debug.curvature) : 0;
+      const outwardErrM = turnDir !== 0 ? -turnDir * debug.lateralErrorM : 0;
+      const outwardRateMps =
+        turnDir !== 0
+          ? -turnDir * frame.speedMps * Math.sin(debug.headingErrorRad)
+          : 0;
+      const isSteerSatDrift =
+        turnDir !== 0 &&
+        Math.abs(debug.steerCmd) >= 0.95 &&
+        outwardErrM > 0.25 &&
+        outwardRateMps > 0.35;
+
+      if (
+        this.throttleCutSinceMs === null &&
+        this.autoDriveTakeoverSinceMs === null &&
+        (absLat > 1.4 || isSteerSatDrift)
+      ) {
         if (this.troubleStartProgressM === null) {
           this.troubleStartProgressM = debug.s;
+          this.troublePeakLatM = debug.lateralErrorM;
+          this.troubleCurvature = debug.curvature;
+        } else if (
+          this.troublePeakLatM === null ||
+          absLat > Math.abs(this.troublePeakLatM)
+        ) {
+          this.troublePeakLatM = debug.lateralErrorM;
+          if (Math.abs(debug.curvature) > 0.0018) {
+            this.troubleCurvature = debug.curvature;
+          }
         }
         this.troubleRecoveredSinceM = null;
-      } else if (absLat < 0.7 && this.troubleStartProgressM !== null) {
+      } else if (
+        absLat < 0.85 &&
+        !isSteerSatDrift &&
+        this.troubleStartProgressM !== null
+      ) {
         if (this.troubleRecoveredSinceM === null) {
           this.troubleRecoveredSinceM = debug.s;
-        } else if (debug.s - this.troubleRecoveredSinceM > 35) {
+        } else if (debug.s - this.troubleRecoveredSinceM > 30) {
           this.troubleStartProgressM = null;
           this.troubleRecoveredSinceM = null;
+          this.troublePeakLatM = null;
+          this.troubleCurvature = null;
         }
       }
     }
@@ -1003,6 +1116,7 @@ export class Gt7AutopilotService {
         s: Number(debug.s.toFixed(1)),
         v: Number((frame.speedMps * 3.6).toFixed(1)),
         vRef: Number((debug.vRefMps * 3.6).toFixed(1)),
+        vTgt: Number((debug.vTargetMps * 3.6).toFixed(1)),
         ey: Number(debug.lateralErrorM.toFixed(2)),
         ep: Number(this.lastHeadingErrorDeg.toFixed(1)),
         curv: Number(debug.curvature.toFixed(4)),
@@ -1013,6 +1127,10 @@ export class Gt7AutopilotService {
         wTgt:
           debug.targetWheelRad !== undefined
             ? Number(debug.targetWheelRad.toFixed(3))
+            : null,
+        wRate:
+          debug.wheelRate !== undefined
+            ? Number(debug.wheelRate.toFixed(2))
             : null,
         yaw: Number(debug.yawRate.toFixed(3)),
         slipDeg:
@@ -1028,6 +1146,7 @@ export class Gt7AutopilotService {
         tRaw: frame.throttleRaw,
         bRaw: frame.brakeRaw,
         sh: debug.shiftAction,
+        grd: debug.guardFlags,
         f: formatFlagsHex(frame.flags.raw),
       });
     }
@@ -1148,6 +1267,18 @@ export class Gt7AutopilotService {
       return;
     }
 
+    if (
+      this.autoDriveTakeoverSinceMs !== null &&
+      now - this.autoDriveTakeoverSinceMs >= AUTO_DRIVE_TAKEOVER_SUSTAIN_MS
+    ) {
+      this.finalizeAttempt(
+        "FAILED_GAME_FLAG",
+        null,
+        `GT7 auto-drive takeover (v=${(frame.speedMps * 3.6).toFixed(1)} vs vTgt=${(debug.vTargetMps * 3.6).toFixed(1)}, tRaw=${frame.throttleRaw}) at s=${debug.s.toFixed(1)}m`
+      );
+      return;
+    }
+
     // Fail detection: game paused / left race mid-run
     if (
       this.maxProgressM > 15 &&
@@ -1186,28 +1317,125 @@ export class Gt7AutopilotService {
       outcome === "FAILED_OFFTRACK" ||
       outcome === "FAILED_STUCK" ||
       outcome === "FAILED_GAME_FLAG";
-    const crashProgressM =
-      this.troubleStartProgressM ?? this.preCutProgressM ?? this.lastProgressM;
+    const refCrashS = this.preCutProgressM ?? this.lastProgressM;
+    let wallBounce: {
+      impactS: number;
+      bounceDir: number;
+      isOutsideWall: boolean;
+      preEy: number;
+      preCurv: number;
+      dvKmh: number;
+      depDeg: number;
+    } | null = null;
+    if (isFailure && this.recentDriveTrace.length >= 7) {
+      const trace = this.recentDriveTrace;
+      const refEndMs = trace[trace.length - 1].receivedAtMs;
+      for (let i = 6; i < trace.length; i += 1) {
+        const cur = trace[i];
+        const prev = trace[i - 6];
+        if (refEndMs - cur.receivedAtMs > 1400) continue;
+        if (refCrashS - prev.s > 120) continue;
+        const vDropMps = prev.vMps - cur.vMps;
+        let depDeg = cur.epDeg - prev.epDeg;
+        while (depDeg > 180) depDeg -= 360;
+        while (depDeg < -180) depDeg += 360;
+        // Uncommanded sudden speed drop + sharp heading bounce = concrete wall impact.
+        // Note: do NOT require cur.brakeRaw < 20 because GT7's fail handler applies
+        // auto-brake (bRaw=42..127) on the impact frame while our brakeCmd is 0.
+        const uncommanded =
+          prev.brakeCmd < 0.08 && cur.brakeCmd < 0.08 && prev.brakeRaw < 20;
+        if (uncommanded && vDropMps >= 0.65 && Math.abs(depDeg) >= 1.6) {
+          const bounceDir = Math.sign(depDeg); // +1 bounced LEFT off RIGHT wall -> nudge LEFT (+)
+          const isOutsideWall =
+            Math.abs(prev.curv) > 0.0012 ? bounceDir * prev.curv > 0 : false;
+          wallBounce = {
+            impactS: prev.s,
+            bounceDir,
+            isOutsideWall,
+            preEy: prev.ey,
+            preCurv: prev.curv,
+            dvKmh: Number(((cur.vMps - prev.vMps) * 3.6).toFixed(1)),
+            depDeg: Number(depDeg.toFixed(1)),
+          };
+          break; // First wall contact only (ignore secondary rebounds)
+        }
+      }
+    }
+
+    const troubleIsRecent =
+      this.troubleStartProgressM !== null &&
+      refCrashS - this.troubleStartProgressM <= 185;
+    const crashProgressM = wallBounce
+      ? wallBounce.impactS
+      : troubleIsRecent
+      ? this.troubleStartProgressM!
+      : Math.max(this.troubleStartProgressM ?? refCrashS, refCrashS - 110);
     const failSegIdx = isFailure
       ? this.optimizer.getSegmentIndex(crashProgressM)
       : null;
 
     let failLateralNudgeM = 0;
+    let failIsOutsideWall = false;
+    let failCrashCurv = 0;
     if (isFailure) {
-      const crashLat = this.preCutLateralErrorM ?? this.lastLateralErrorM;
-      const crashCurv = this.preCutCurvature ?? this.lastCurvature;
-      if (
-        Math.abs(crashLat) > 0.45 &&
-        Math.abs(crashCurv) > 0.004 &&
-        crashLat * crashCurv > 0
-      ) {
-        failLateralNudgeM = -Math.sign(crashCurv) * 0.35;
+      if (wallBounce) {
+        failCrashCurv = wallBounce.preCurv;
+        failIsOutsideWall = wallBounce.isOutsideWall;
+        failLateralNudgeM =
+          wallBounce.bounceDir * (wallBounce.isOutsideWall ? 0.40 : 0.35);
+      } else {
+        const crashLat =
+          (troubleIsRecent ? this.troublePeakLatM : null) ??
+          this.preCutLateralErrorM ??
+          this.lastLateralErrorM;
+        const crashCurv =
+          (troubleIsRecent ? this.troubleCurvature : null) ??
+          this.preCutCurvature ??
+          this.lastCurvature;
+        failCrashCurv = crashCurv;
+        if (
+          Math.abs(crashCurv) > 0.0025 &&
+          Math.abs(crashLat) > 0.45 &&
+          crashLat * crashCurv > 0
+        ) {
+          // Hit inside wall/curb: nudge outward away from inside wall
+          failLateralNudgeM = -Math.sign(crashCurv) * 0.35;
+        } else if (
+          Math.abs(crashCurv) > 0.0010 &&
+          Math.abs(crashLat) > 0.50 &&
+          crashLat * crashCurv < 0
+        ) {
+          // Hit outside wall (including low-curvature corner exits like S-1 s=1197m):
+          // nudge inward + slow entry
+          failLateralNudgeM = Math.sign(crashCurv) * 0.40;
+          failIsOutsideWall = true;
+        }
       }
     }
 
     if (lapTimeSec !== null) {
       this.lastLapTimeSec = Number(lapTimeSec.toFixed(3));
     }
+
+    const profileForMask = this.activeProfile;
+    const isSegmentLatAllowed =
+      Math.abs(failLateralNudgeM) > 0.05 && Math.abs(failCrashCurv) > 0.0012
+        ? (segIdx: number): boolean => {
+            const dir = Math.sign(failCrashCurv);
+            let minSigned = Infinity;
+            let maxSigned = -Infinity;
+            for (const frac of [0.15, 0.5, 0.85]) {
+              const s = segIdx * SEGMENT_LENGTH_M + frac * SEGMENT_LENGTH_M;
+              if (s < 0 || s > profileForMask.totalLengthM) continue;
+              const sc = sampleAtS(profileForMask, s).curvature * dir;
+              if (sc < minSigned) minSigned = sc;
+              if (sc > maxSigned) maxSigned = sc;
+            }
+            if (minSigned < -0.0035) return false;
+            if (!failIsOutsideWall && maxSigned < 0.0008) return false;
+            return true;
+          }
+        : undefined;
 
     const summary = this.optimizer.recordAttemptAndPrepareNext(
       {
@@ -1223,7 +1451,7 @@ export class Gt7AutopilotService {
         failSegmentIndex: failSegIdx,
         note,
       },
-      { failLateralNudgeM }
+      { failLateralNudgeM, failIsOutsideWall, isSegmentLatAllowed }
     );
 
     this.bestLapTimeSec = this.optimizer.bestLapTimeSec;
@@ -1235,7 +1463,15 @@ export class Gt7AutopilotService {
     this.logger.info(
       "attempt",
       `Attempt #${summary.attempt}: ${summary.outcome}`,
-      failLateralNudgeM !== 0 ? { ...summary, failLateralNudgeM } : summary
+      failLateralNudgeM !== 0 || wallBounce !== null
+        ? {
+            ...summary,
+            ...(failLateralNudgeM !== 0
+              ? { failLateralNudgeM, failIsOutsideWall }
+              : {}),
+            ...(wallBounce ? { wallBounce } : {}),
+          }
+        : summary
     );
 
     if (outcome === "GOLD") {

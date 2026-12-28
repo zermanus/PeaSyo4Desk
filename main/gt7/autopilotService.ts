@@ -50,7 +50,12 @@ const COUNTDOWN_DIAG_WINDOW_MS = 5000;
 const COUNTDOWN_DIAG_INTERVAL_MS = 200;
 const THROTTLE_CUT_NEUTRAL_MS = 150;
 const THROTTLE_CUT_SUSTAIN_MS = 450;
-const AUTO_DRIVE_TAKEOVER_SUSTAIN_MS = 1200;
+const AI_BRAKE_OVERRIDE_SUSTAIN_MS = 450;
+const AI_THR_HIGH_OVERRIDE_SUSTAIN_MS = 900;
+const AI_THR_LOW_OVERRIDE_SUSTAIN_MS = 1100;
+const AI_STEER_IGNORED_SUSTAIN_MS = 1100;
+const CMD_WINDOW_MS = 350;
+const RECENT_DRIVE_TRACE_MAX_FRAMES = 420;
 const FINISH_CUT_SUSTAIN_MS = 180;
 const REACTIVE_RETRY_TICK_MS = 350;
 const REACTIVE_RETRY_MAX_PULSES = 8;
@@ -100,6 +105,19 @@ export class Gt7AutopilotService {
   private stuckSinceMs: number | null = null;
   private throttleCutSinceMs: number | null = null;
   private autoDriveTakeoverSinceMs: number | null = null;
+  private aiBrakeOverrideSinceMs: number | null = null;
+  private aiThrHighOverrideSinceMs: number | null = null;
+  private aiThrLowOverrideSinceMs: number | null = null;
+  private aiSteerIgnoredSinceMs: number | null = null;
+  private autoDriveTakeoverReason: string | null = null;
+  private lastShiftEventMs = 0;
+  private lastObservedGear: number | null = null;
+  private recentCmdWindow: Array<{
+    receivedAtMs: number;
+    throttleCmd: number;
+    brakeCmd: number;
+    steerCmd: number;
+  }> = [];
   private preCutProgressM: number | null = null;
   private preCutLateralErrorM: number | null = null;
   private preCutCurvature: number | null = null;
@@ -728,6 +746,14 @@ export class Gt7AutopilotService {
     this.stuckSinceMs = null;
     this.throttleCutSinceMs = null;
     this.autoDriveTakeoverSinceMs = null;
+    this.aiBrakeOverrideSinceMs = null;
+    this.aiThrHighOverrideSinceMs = null;
+    this.aiThrLowOverrideSinceMs = null;
+    this.aiSteerIgnoredSinceMs = null;
+    this.autoDriveTakeoverReason = null;
+    this.lastShiftEventMs = 0;
+    this.lastObservedGear = null;
+    this.recentCmdWindow = [];
     this.preCutProgressM = null;
     this.preCutLateralErrorM = null;
     this.preCutCurvature = null;
@@ -955,32 +981,142 @@ export class Gt7AutopilotService {
       }
     }
 
-    const gt7AutoDriveTakeover =
+    if (
+      !frame.flags.inGear ||
+      debug.shiftAction !== "none" ||
+      (this.lastObservedGear !== null &&
+        frame.currentGear !== this.lastObservedGear)
+    ) {
+      this.lastShiftEventMs = now;
+    }
+    this.lastObservedGear = frame.currentGear;
+
+    const canDetectTakeover =
       this.maxProgressM > 20 &&
       prevProgressRatio < 0.85 &&
       this.phase === "driving" &&
-      frame.flags.inGear &&
-      this.lastCmdThrottle > 0.75 &&
-      this.lastCmdBrake < 0.05 &&
-      frame.brakeRaw < 15 &&
-      frame.throttleRaw < 145 &&
-      this.lastCmdThrottle * 255 - frame.throttleRaw > 95 &&
-      debug.vTargetMps - frame.speedMps > 5.0;
+      this.recentCmdWindow.length >= 6;
+    if (canDetectTakeover) {
+      let cmdThrMin = Infinity;
+      let cmdThrMax = -Infinity;
+      let cmdBrkMax = -Infinity;
+      let cmdSteerMin = Infinity;
+      let cmdSteerMax = -Infinity;
+      for (const c of this.recentCmdWindow) {
+        if (c.throttleCmd < cmdThrMin) cmdThrMin = c.throttleCmd;
+        if (c.throttleCmd > cmdThrMax) cmdThrMax = c.throttleCmd;
+        if (c.brakeCmd > cmdBrkMax) cmdBrkMax = c.brakeCmd;
+        if (c.steerCmd < cmdSteerMin) cmdSteerMin = c.steerCmd;
+        if (c.steerCmd > cmdSteerMax) cmdSteerMax = c.steerCmd;
+      }
 
-    if (gt7AutoDriveTakeover) {
-      if (this.autoDriveTakeoverSinceMs === null) {
-        this.autoDriveTakeoverSinceMs = now;
+      const gearStable =
+        frame.flags.inGear && now - this.lastShiftEventMs > 450;
+
+      // B1: Uncommanded AI brake while commanding throttle
+      const aiBrakeOverride =
+        cmdBrkMax < 0.04 && cmdThrMin > 0.35 && frame.brakeRaw >= 50;
+      this.aiBrakeOverrideSinceMs = aiBrakeOverride
+        ? (this.aiBrakeOverrideSinceMs ?? now)
+        : null;
+
+      // B2a: Uncommanded AI throttle floor while we lifted / feathered
+      const aiThrHighOverride =
+        gearStable &&
+        cmdBrkMax < 0.04 &&
+        frame.brakeRaw < 15 &&
+        cmdThrMax <= 0.72 &&
+        frame.throttleRaw - cmdThrMax * 255 >= 60;
+      this.aiThrHighOverrideSinceMs = aiThrHighOverride
+        ? (this.aiThrHighOverrideSinceMs ?? now)
+        : null;
+
+      // B2b: Uncommanded AI throttle cap (incl. GT7 80 km/h speed-cap takeover)
+      const aiThrLowOverride =
+        gearStable &&
+        cmdBrkMax < 0.04 &&
+        frame.brakeRaw < 15 &&
+        !frame.flags.revLimiter &&
+        !frame.flags.tcsActive &&
+        cmdThrMin >= 0.70 &&
+        frame.throttleRaw < 210 &&
+        cmdThrMin * 255 - frame.throttleRaw >= 50 &&
+        (debug.vTargetMps - frame.speedMps > 2.8 ||
+          (frame.speedMps >= 19.5 &&
+            frame.speedMps <= 23.2 &&
+            debug.vTargetMps - frame.speedMps > 1.1));
+      this.aiThrLowOverrideSinceMs = aiThrLowOverride
+        ? (this.aiThrLowOverrideSinceMs ?? now)
+        : null;
+
+      // B3: Full steering lock held while wheel rotation remains ignored
+      let aiSteerIgnored = false;
+      if (
+        this.activeProfile.hasSteeringField &&
+        frame.wheelRotation !== undefined
+      ) {
+        const cmdDir =
+          cmdSteerMin >= 0.85
+            ? this.config.invertSteering
+              ? 1
+              : -1
+            : cmdSteerMax <= -0.85
+            ? this.config.invertSteering
+              ? -1
+              : 1
+            : 0;
+        aiSteerIgnored =
+          cmdDir !== 0 &&
+          debug.targetWheelRad !== undefined &&
+          cmdDir * debug.targetWheelRad > 1.5 &&
+          cmdDir * frame.wheelRotation < 0.35 &&
+          cmdDir * (frame.steeringAngularVelocity ?? 0) < 0.45 &&
+          Math.abs(frame.bodySlipRad ?? 0) < 0.32;
+      }
+      this.aiSteerIgnoredSinceMs = aiSteerIgnored
+        ? (this.aiSteerIgnoredSinceMs ?? now)
+        : null;
+
+      const activeSince = [
+        this.aiBrakeOverrideSinceMs,
+        this.aiThrHighOverrideSinceMs,
+        this.aiThrLowOverrideSinceMs,
+        this.aiSteerIgnoredSinceMs,
+      ].filter((t): t is number => t !== null);
+
+      if (activeSince.length > 0) {
+        this.autoDriveTakeoverSinceMs = Math.min(...activeSince);
         if (this.preCutProgressM === null) {
           this.preCutProgressM = debug.s;
           this.preCutLateralErrorM = debug.lateralErrorM;
           this.preCutCurvature = debug.curvature;
         }
+      } else {
+        this.autoDriveTakeoverSinceMs = null;
+        this.autoDriveTakeoverReason = null;
       }
     } else {
+      this.aiBrakeOverrideSinceMs = null;
+      this.aiThrHighOverrideSinceMs = null;
+      this.aiThrLowOverrideSinceMs = null;
+      this.aiSteerIgnoredSinceMs = null;
       this.autoDriveTakeoverSinceMs = null;
+      this.autoDriveTakeoverReason = null;
     }
 
     this.sendController(output);
+    this.recentCmdWindow.push({
+      receivedAtMs: now,
+      throttleCmd: debug.throttleCmd,
+      brakeCmd: debug.brakeCmd,
+      steerCmd: debug.steerCmd,
+    });
+    while (
+      this.recentCmdWindow.length > 0 &&
+      now - this.recentCmdWindow[0].receivedAtMs > CMD_WINDOW_MS
+    ) {
+      this.recentCmdWindow.shift();
+    }
 
     this.lastProgressM = debug.s;
     this.lastLateralErrorM = debug.lateralErrorM;
@@ -1030,6 +1166,7 @@ export class Gt7AutopilotService {
         sanSteerPts: sanStats.modifiedPoints,
         kYaw: Number(sanStats.fittedYawSteerGain.toFixed(2)),
         ceilZones: this.controller.getProactiveCeilingZoneCount(),
+        looseSurf: Number(this.controller.getLooseSurfaceFactor().toFixed(2)),
         speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
       });
     }
@@ -1057,7 +1194,7 @@ export class Gt7AutopilotService {
         brakeCmd: debug.brakeCmd,
         brakeRaw: frame.brakeRaw,
       });
-      if (this.recentDriveTrace.length > 95) {
+      if (this.recentDriveTrace.length > RECENT_DRIVE_TRACE_MAX_FRAMES) {
         this.recentDriveTrace.shift();
       }
 
@@ -1267,14 +1404,26 @@ export class Gt7AutopilotService {
       return;
     }
 
-    if (
-      this.autoDriveTakeoverSinceMs !== null &&
-      now - this.autoDriveTakeoverSinceMs >= AUTO_DRIVE_TAKEOVER_SUSTAIN_MS
-    ) {
+    const takeoverReason =
+      this.aiBrakeOverrideSinceMs !== null &&
+      now - this.aiBrakeOverrideSinceMs >= AI_BRAKE_OVERRIDE_SUSTAIN_MS
+        ? "ai_brake"
+        : this.aiThrHighOverrideSinceMs !== null &&
+          now - this.aiThrHighOverrideSinceMs >= AI_THR_HIGH_OVERRIDE_SUSTAIN_MS
+        ? "ai_thr_high"
+        : this.aiThrLowOverrideSinceMs !== null &&
+          now - this.aiThrLowOverrideSinceMs >= AI_THR_LOW_OVERRIDE_SUSTAIN_MS
+        ? "ai_thr_low"
+        : this.aiSteerIgnoredSinceMs !== null &&
+          now - this.aiSteerIgnoredSinceMs >= AI_STEER_IGNORED_SUSTAIN_MS
+        ? "ai_steer_ignored"
+        : null;
+    if (takeoverReason !== null) {
+      this.autoDriveTakeoverReason = takeoverReason;
       this.finalizeAttempt(
         "FAILED_GAME_FLAG",
         null,
-        `GT7 auto-drive takeover (v=${(frame.speedMps * 3.6).toFixed(1)} vs vTgt=${(debug.vTargetMps * 3.6).toFixed(1)}, tRaw=${frame.throttleRaw}) at s=${debug.s.toFixed(1)}m`
+        `GT7 auto-drive takeover [${takeoverReason}] (v=${(frame.speedMps * 3.6).toFixed(1)} vs vTgt=${(debug.vTargetMps * 3.6).toFixed(1)}, tRaw=${frame.throttleRaw}, bRaw=${frame.brakeRaw}) at s=${debug.s.toFixed(1)}m`
       );
       return;
     }
@@ -1333,8 +1482,8 @@ export class Gt7AutopilotService {
       for (let i = 6; i < trace.length; i += 1) {
         const cur = trace[i];
         const prev = trace[i - 6];
-        if (refEndMs - cur.receivedAtMs > 1400) continue;
-        if (refCrashS - prev.s > 120) continue;
+        if (refEndMs - cur.receivedAtMs > 6500) continue;
+        if (refCrashS - prev.s > 220) continue;
         const vDropMps = prev.vMps - cur.vMps;
         let depDeg = cur.epDeg - prev.epDeg;
         while (depDeg > 180) depDeg -= 360;
@@ -1348,23 +1497,44 @@ export class Gt7AutopilotService {
           const bounceDir = Math.sign(depDeg); // +1 bounced LEFT off RIGHT wall -> nudge LEFT (+)
           const isOutsideWall =
             Math.abs(prev.curv) > 0.0012 ? bounceDir * prev.curv > 0 : false;
-          wallBounce = {
-            impactS: prev.s,
-            bounceDir,
-            isOutsideWall,
-            preEy: prev.ey,
-            preCurv: prev.curv,
-            dvKmh: Number(((cur.vMps - prev.vMps) * 3.6).toFixed(1)),
-            depDeg: Number(depDeg.toFixed(1)),
-          };
-          break; // First wall contact only (ignore secondary rebounds)
+          const isSevereCrash = vDropMps >= 4.0 && Math.abs(depDeg) >= 4.0;
+          if (wallBounce === null) {
+            wallBounce = {
+              impactS: prev.s,
+              bounceDir,
+              isOutsideWall,
+              preEy: prev.ey,
+              preCurv: prev.curv,
+              dvKmh: Number(((cur.vMps - prev.vMps) * 3.6).toFixed(1)),
+              depDeg: Number(depDeg.toFixed(1)),
+            };
+            if (isSevereCrash) break;
+          } else {
+            const prevSevere =
+              Math.abs(wallBounce.dvKmh) >= 4.0 * 3.6 &&
+              Math.abs(wallBounce.depDeg) >= 4.0;
+            const prevIdxTime =
+              prevSevere ? Infinity : refEndMs - cur.receivedAtMs;
+            if (!prevSevere && isSevereCrash && prevIdxTime <= 6500) {
+              wallBounce = {
+                impactS: prev.s,
+                bounceDir,
+                isOutsideWall,
+                preEy: prev.ey,
+                preCurv: prev.curv,
+                dvKmh: Number(((cur.vMps - prev.vMps) * 3.6).toFixed(1)),
+                depDeg: Number(depDeg.toFixed(1)),
+              };
+              break;
+            }
+          }
         }
       }
     }
 
     const troubleIsRecent =
       this.troubleStartProgressM !== null &&
-      refCrashS - this.troubleStartProgressM <= 185;
+      refCrashS - this.troubleStartProgressM <= 220;
     const crashProgressM = wallBounce
       ? wallBounce.impactS
       : troubleIsRecent

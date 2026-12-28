@@ -12,7 +12,12 @@
     "lint:fix": "eslint . --ext .ts --fix && eslint renderer/ --ext .tsx --fix",
     "postinstall": "electron-builder install-app-deps",
     "publish": "electron-builder -p onTag",
-    "flatpak-build": "nextron build --no-pack && electron-builder --dir"
+    "flatpak-build": "nextron build --no-pack && electron-builder --dir",
+    "gt7:inspect": "node scripts/gt7-tools/inspect-log.mjs",
+    "gt7:profile": "node scripts/gt7-tools/analyze-profile.mjs",
+    "gt7:sysid": "node scripts/gt7-tools/sysid.mjs",
+    "gt7:sim": "node scripts/gt7-tools/sim-closed-loop.mjs",
+    "gt7:verify": "node scripts/gt7-tools/verify-suite.mjs"
   },
   "dependencies": {
     "@ffmpeg-installer/ffmpeg": "^1.1.0",

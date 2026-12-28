@@ -73,3 +73,6 @@ yarn-error.log
 /coverage
 
 *.tsbuildinfo
+
+# Native player temporary test executables
+native-player/bin/*.exe

@@ -12,9 +12,11 @@ files:
       - package.json
       - app
       - peasyo-lib
+      - native-player/bin/*.node
 asarUnpack:
   - node_modules/peasyo-sdl-lib/**/*
   - peasyo-lib/**/*.node
+  - native-player/bin/**/*.node
 extraResources:
   - from: resources/icon.ico
     to: icon.ico

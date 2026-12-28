@@ -28,6 +28,29 @@ const isWebcodecDefaultPlatform = () => {
   return false;
 };
 
+const isNativeDefaultPlatform = () => {
+  if (typeof process !== "undefined" && typeof process.platform === "string") {
+    return process.platform === "win32";
+  }
+
+  if (typeof navigator !== "undefined") {
+    const platformText = `${navigator.userAgent || ""} ${navigator.platform || ""}`;
+    return /win/i.test(platformText);
+  }
+
+  return false;
+};
+
+const getDefaultStreamRenderer = () => {
+  if (isWebcodecDefaultPlatform()) {
+    return "webcodec";
+  }
+  if (isNativeDefaultPlatform()) {
+    return "native";
+  }
+  return "ffmpeg";
+};
+
 export const defaultSettings = {
   locale: "en",
   fullscreen: false,
@@ -104,7 +127,9 @@ export const defaultSettings = {
   use_vulkan: false,
   fsr: false,
   fsr_sharpness: 2,
-  stream_renderer: isWebcodecDefaultPlatform() ? "webcodec" : "ffmpeg",
+  stream_renderer: getDefaultStreamRenderer(),
+  native_allow_tearing: true,
+  native_hud: false,
   stream_webcodec_steamos_profile: "stable",
   stream_brightness: 100,
   stream_disconnect_standby: false,

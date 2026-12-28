@@ -222,12 +222,15 @@ function SettingsPage() {
     void loadVerboseLogInfo();
   }, []);
 
+  const isWindowsRuntime =
+    typeof navigator !== "undefined" && /win/i.test(`${navigator.userAgent || ""} ${navigator.platform || ""}`);
   const settingsMetas = useMemo(
     () =>
       getSettingsMetas(t, {
         isLinuxRuntime: isLinuxOrSteamOsRuntime(),
+        isWindowsRuntime,
       }),
-    [t]
+    [t, isWindowsRuntime]
   );
   const localMetas = settingsMetas.local || [];
   const remoteMetas = settingsMetas.remote || [];
@@ -237,12 +240,15 @@ function SettingsPage() {
         if (item.linuxOnly) {
           return showLinuxHdrHint;
         }
+        if (item.windowsOnly) {
+          return isWindowsRuntime;
+        }
         if (item.hideOnLinux && showLinuxHdrHint) {
           return false;
         }
         return true;
       }),
-    [settingsMetas, showLinuxHdrHint]
+    [settingsMetas, showLinuxHdrHint, isWindowsRuntime]
   );
   const shouldShowFeedbackEntry = settings?.locale === "zh" || settings?.locale === "zht";
   const isWebGamepadKernel = resolveGamepadKernel(settings) === "web";

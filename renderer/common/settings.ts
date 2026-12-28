@@ -1,5 +1,5 @@
 const getSettingsMetas = (t, options = {}) => {
-  const { isLinuxRuntime = false } = options as any;
+  const { isLinuxRuntime = false, isWindowsRuntime = false } = options as any;
 
   return {
     base: [
@@ -80,8 +80,33 @@ const getSettingsMetas = (t, options = {}) => {
         needRestart: isLinuxRuntime,
         hideOnLinux: true,
         data: [
+          ...(isWindowsRuntime
+            ? [{ value: "native", label: t("Native D3D11 (Low Latency)") }]
+            : []),
           { value: "ffmpeg", label: "FFmpeg" },
           { value: "webcodec", label: "WebCodec" },
+        ],
+      },
+      {
+        name: "native_allow_tearing",
+        type: "radio",
+        title: t("Allow Tearing / VRR"),
+        description: t("Allow Tearing / VRR desc"),
+        windowsOnly: true,
+        data: [
+          { value: true, label: t("Enable") },
+          { value: false, label: t("Disable") },
+        ],
+      },
+      {
+        name: "native_hud",
+        type: "radio",
+        title: t("Native latency HUD"),
+        description: t("Native latency HUD desc"),
+        windowsOnly: true,
+        data: [
+          { value: false, label: t("Disable") },
+          { value: true, label: t("Enable") },
         ],
       },
       {

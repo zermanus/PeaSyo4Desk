@@ -2415,6 +2415,25 @@ export default class IpcApp extends IpcBase {
     return Promise.resolve(StreamSessionManager.getPerformanceStats());
   }
 
+  getNativePlayerCapabilities() {
+    return Promise.resolve(StreamSessionManager.getNativeCapabilities());
+  }
+
+  focusNativeStreamWindow() {
+    StreamSessionManager.focusNativeWindow();
+    return Promise.resolve({ ok: true });
+  }
+
+  setNativeStreamHud(data: { visible?: boolean }) {
+    StreamSessionManager.setNativeHudVisible(!!data?.visible);
+    return Promise.resolve({ ok: true });
+  }
+
+  setNativeStreamMuted(data: { muted?: boolean }) {
+    StreamSessionManager.setNativeMuted(!!data?.muted);
+    return Promise.resolve({ ok: true });
+  }
+
   gotoBedAndStopStreamSession() {
     return StreamSessionManager.gotoBedAndStop(true);
   }

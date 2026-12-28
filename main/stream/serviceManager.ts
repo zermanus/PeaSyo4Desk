@@ -1,13 +1,31 @@
 import { StreamSessionService as FfmpegStreamSessionService } from "./session";
 import { StreamSessionService as WebCodecStreamSessionService } from "./webcodecSession";
+import { NativeD3d11StreamSessionService } from "./nativeD3d11Session";
+import { getNativePlayerCapabilities, isNativePlayerAvailable } from "../nativePlayerLib";
 
-type StreamSessionMode = "ffmpeg" | "webcodec";
+type StreamSessionMode = "ffmpeg" | "webcodec" | "native";
 
-type SessionService = typeof FfmpegStreamSessionService;
+type SessionService = {
+  startSession(data: any): Promise<any>;
+  attachStreamWebContents(webContents: any): void;
+  startSocketServer(): Promise<any>;
+  stopSocketServer(): Promise<any>;
+  stopSession(closeSocketServer?: boolean): Promise<any>;
+  gotoBedAndStop(closeSocketServer?: boolean): Promise<any>;
+  setControllerStateDirect(state: any): void;
+  sendKeyboardCommand?(command: any): void;
+  setLoginPin?(pin: any): void;
+  setMicrophoneEnabled?(enabled: boolean): void;
+  pushMicrophonePcm?(data: any): void;
+  triggerNativeGamepadRumble?(data: any): any;
+  notifyVideoFrameRendered?(sampleId?: number): void;
+  getPerformanceStats(): any;
+};
 
 const services: Record<StreamSessionMode, SessionService> = {
   ffmpeg: FfmpegStreamSessionService,
   webcodec: WebCodecStreamSessionService,
+  native: NativeD3d11StreamSessionService,
 };
 
 let activeMode: StreamSessionMode = "ffmpeg";
@@ -20,13 +38,22 @@ const resolveMode = (data: any): StreamSessionMode => {
   const explicitMode = String(data?.sessionType || data?.stream_renderer || "")
     .trim()
     .toLowerCase();
+  if (explicitMode === "native") {
+    return isNativePlayerAvailable() ? "native" : "webcodec";
+  }
   if (explicitMode === "webcodec") {
     return "webcodec";
+  }
+  if (explicitMode === "ffmpeg") {
+    return "ffmpeg";
   }
 
   const settingsMode = String(data?.settings?.stream_renderer || "")
     .trim()
     .toLowerCase();
+  if (settingsMode === "native") {
+    return isNativePlayerAvailable() ? "native" : "webcodec";
+  }
   return settingsMode === "webcodec" ? "webcodec" : "ffmpeg";
 };
 
@@ -86,5 +113,23 @@ export const StreamSessionManager = {
   },
   getPerformanceStats() {
     return getActiveService().getPerformanceStats();
+  },
+  getNativeCapabilities() {
+    return getNativePlayerCapabilities();
+  },
+  setNativeHudVisible(visible: boolean) {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.setHudVisible(visible);
+    }
+  },
+  setNativeMuted(muted: boolean) {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.setMuted(muted);
+    }
+  },
+  focusNativeWindow() {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.focusWindow();
+    }
   },
 };

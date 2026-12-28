@@ -74,5 +74,13 @@
   "RTT": "延迟",
   "PL": "丢包",
   "BT": "码率",
-  "DT": "解码"
+  "DT": "解码",
+  "Native D3D11 Stream": "原生 D3D11 极限低延迟串流",
+  "Render": "渲染",
+  "Client Total": "端内总耗时",
+  "Audio Buffer": "音频缓冲",
+  "Focus Native Window": "切回原生窗口",
+  "Show HUD": "显示 HUD",
+  "Hide HUD": "隐藏 HUD",
+  "NativeShortcutsHint": "快捷键：View+Menu = PS 键 | View+LB = 触摸板点击 | View+Y / F3 = 延迟 HUD | 长按 LB+RB+View+Menu 或 Esc = 退出 | F11 / Alt+Enter = 全屏 | M = 静音"
 }

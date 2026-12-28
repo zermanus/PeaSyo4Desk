@@ -74,5 +74,13 @@
   "RTT": "RTT",
   "PL": "PL",
   "BT": "BT",
-  "DT": "DT"
+  "DT": "DT",
+  "Native D3D11 Stream": "Native D3D11 Low-Latency Stream",
+  "Render": "Render",
+  "Client Total": "Client Total",
+  "Audio Buffer": "Audio Buf",
+  "Focus Native Window": "Focus Native Window",
+  "Show HUD": "Show HUD",
+  "Hide HUD": "Hide HUD",
+  "NativeShortcutsHint": "Shortcuts: View+Menu = PS | View+LB = Touchpad | View+Y / F3 = Latency HUD | Hold LB+RB+View+Menu or Esc = Exit | F11 / Alt+Enter = Fullscreen | M = Mute"
 }

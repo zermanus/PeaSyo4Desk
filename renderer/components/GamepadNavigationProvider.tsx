@@ -27,7 +27,7 @@ const EXTRA_FOCUS_ELEMS = [
 
 const FOCUSABLE_SELECTOR = `${FOCUS_ELEMS}, ${EXTRA_FOCUS_ELEMS}`;
 const OVERLAY_SELECTOR = '[role="dialog"], [role="menu"], [role="listbox"]';
-const DISABLED_PAGES = new Set(["stream", "webStream", "test", "nativeTest", "map"]);
+const DISABLED_PAGES = new Set(["stream", "webStream", "nativeStream", "test", "nativeTest", "map"]);
 
 const INITIAL_REPEAT_DELAY_MS = 280;
 const REPEAT_INTERVAL_MS = 130;

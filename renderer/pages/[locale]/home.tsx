@@ -43,6 +43,15 @@ const isLinuxOrSteamOsRuntime = () => {
   return /linux|steamos|steam deck/i.test(platformText);
 };
 
+const isWindowsRuntime = () => {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+
+  const platformText = `${navigator.userAgent || ""} ${navigator.platform || ""}`;
+  return /win/i.test(platformText);
+};
+
 function Home() {
   const { t, i18n: { language: locale } } = useTranslation("home");
   const { t: tCommon } = useTranslation("common");
@@ -273,11 +282,14 @@ function Home() {
       PENDING_STREAM_STORAGE_KEY,
       JSON.stringify(pendingConfig)
     );
+    const rendererMode = String(settings?.stream_renderer || "ffmpeg").trim().toLowerCase();
     const streamRoute = isLinuxOrSteamOsRuntime()
       ? "webStream"
-      : String(settings?.stream_renderer || "ffmpeg").trim().toLowerCase() === "webcodec"
-        ? "webStream"
-        : "stream";
+      : rendererMode === "native" && isWindowsRuntime()
+        ? "nativeStream"
+        : rendererMode === "webcodec"
+          ? "webStream"
+          : "stream";
     router.push(`/${locale}/${streamRoute}`);
   };
 

@@ -1475,6 +1475,7 @@ export class Gt7AutopilotService {
       preCurv: number;
       dvKmh: number;
       depDeg: number;
+      washoutS?: number;
     } | null = null;
     if (isFailure && this.recentDriveTrace.length >= 7) {
       const trace = this.recentDriveTrace;
@@ -1530,13 +1531,48 @@ export class Gt7AutopilotService {
           }
         }
       }
+
+      // S-bend washout reclassification: when a car washes wide off an earlier
+      // opposite-sign corner and strikes the wall just past the inflection point,
+      // attribute the crash back to the peak curvature of the washed-out corner.
+      if (
+        wallBounce !== null &&
+        !wallBounce.isOutsideWall &&
+        Math.abs(wallBounce.preEy) > 1.8 &&
+        wallBounce.preEy * wallBounce.bounceDir < -1.5
+      ) {
+        let washout: { s: number; curv: number } | null = null;
+        for (let k = trace.length - 1; k >= 0; k -= 1) {
+          const entry = trace[k];
+          const ds = wallBounce.impactS - entry.s;
+          if (ds < 6) continue;
+          if (ds > 70) break;
+          if (
+            entry.ey * wallBounce.bounceDir < -0.9 &&
+            entry.curv * wallBounce.bounceDir > 0.0035
+          ) {
+            if (
+              !washout ||
+              entry.curv * wallBounce.bounceDir >
+                washout.curv * wallBounce.bounceDir
+            ) {
+              washout = { s: entry.s, curv: entry.curv };
+            }
+          }
+        }
+        if (washout) {
+          wallBounce.isOutsideWall = true;
+          wallBounce.preCurv = washout.curv;
+          wallBounce.washoutS = washout.s;
+        }
+      }
     }
 
     const troubleIsRecent =
       this.troubleStartProgressM !== null &&
       refCrashS - this.troubleStartProgressM <= 220;
     const crashProgressM = wallBounce
-      ? wallBounce.impactS
+      ? wallBounce.washoutS ?? wallBounce.impactS
       : troubleIsRecent
       ? this.troubleStartProgressM!
       : Math.max(this.troubleStartProgressM ?? refCrashS, refCrashS - 110);

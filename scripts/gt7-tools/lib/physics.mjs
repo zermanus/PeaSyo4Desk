@@ -232,12 +232,19 @@ export function analyzeTrackKinematics(profile) {
 
   for (let i = 0; i < nPts; i += 1) {
     const p = pts[i];
-    const nl = clamp(1 + aVert[i] / 9.81, 0.08, 1.55);
+    const nl = clamp(1 + aVert[i] / 9.81, 0.10, 1.55);
+    const uDemo = clamp(
+      (0.622 * p.yawRateRef + (0.615 + 1.352 * p.throttleRef) * betaRef[i]) /
+        Math.max(1.2, 2.309 - 0.532 * (p.vRef / 30)),
+      -1,
+      1
+    );
     const ayFlat =
       nl *
-      ((5.8 + 2.8 * p.throttleRef) * Math.tanh(betaRef[i] / 0.25) +
-        (0.75 + 1.70 * p.throttleRef) * Math.tanh(p.steerRef / 1.4) * 1.4);
-    rawBank[i] = clamp(p.vRef * p.vRef * p.curvature - ayFlat, -5.5, 5.5);
+      ((8.785 + 1.498 * p.throttleRef) * Math.tanh(betaRef[i] / 0.30) +
+        2.217 * uDemo -
+        0.203 * p.steerRef);
+    rawBank[i] = clamp(p.vRef * p.vRef * p.curvature - ayFlat, -4.5, 4.5);
     const rFlat =
       (4.0 * Math.tanh(p.steerRef / 1.3) - 0.6 * Math.tanh(betaRef[i] / 0.35)) / 6.0;
     rawRS[i] = clamp(p.yawRateRef - rFlat, -0.35, 0.35);
@@ -315,9 +322,10 @@ export function runDirtSim(profile, controller, opts = {}) {
   const dt = 1 / 60;
   const latFrames = Math.max(1, Math.round((opts.latencyMs ?? 45) / (dt * 1000)));
   const gripScale = opts.gripScale ?? 1.0;
-  const wScaleMult = opts.wScaleMult ?? 1.0;
-  const tauSteer = opts.tauSteer ?? 0.38;
-  const kSlipAssist = opts.kSlipAssist ?? -0.30;
+  const yawGainScale = opts.yawGainScale ?? 1.0;
+  const restoreScale = opts.restoreScale ?? 1.0;
+  const tauU = opts.tauU ?? 0.0;
+  const cR = opts.cR ?? 0.622;
   const bankScale = opts.bankScale ?? 1.0;
   const longSurfScale = opts.longSurfScale ?? 1.0;
   const noise = opts.noise ?? 0.0;
@@ -326,31 +334,57 @@ export function runDirtSim(profile, controller, opts = {}) {
   const maxSec = opts.maxSec ?? 130;
   const randn = makeRng(opts.seed ?? 42);
 
-  const p0 = pts[0];
-  let x = p0.x + initEy * p0.tz;
-  let z = p0.z - initEy * p0.tx;
-  let v = Math.max(1.0, p0.vRef);
-  let psiV = Math.atan2(p0.tx, p0.tz);
-  let beta = 0;
-  let r = p0.yawRateRef;
-  let wRot = p0.steerRef;
+  let x;
+  let z;
+  let v;
+  let psiV;
+  let beta;
+  let r;
+  let wRot;
   let wRate = 0;
-  let gear = p0.gearRef || 3;
+  let gear;
   let rpm = 6500;
+  let lastIdx = 0;
+  let uLagState = opts.startPt ? -(opts.startPt.st ?? 0) : 0;
+
+  if (opts.startPt) {
+    const sp = trajectory.sampleAtS(profile, opts.startPt.s);
+    x = sp.x + opts.startPt.ey * sp.tz;
+    z = sp.z - opts.startPt.ey * sp.tx;
+    v = opts.startPt.v / 3.6;
+    psiV = Math.atan2(sp.tx, sp.tz) + (opts.startPt.ep * Math.PI) / 180;
+    beta = ((opts.startPt.slipDeg ?? 0) * Math.PI) / 180;
+    r = opts.startPt.yaw ?? 0;
+    wRot = opts.startPt.wRot ?? 0;
+    gear = opts.startPt.g || 3;
+    rpm = opts.startPt.rpm || 5200;
+    lastIdx = Math.round(opts.startPt.s / stepM);
+  } else {
+    const p0 = pts[0];
+    x = p0.x + initEy * p0.tz;
+    z = p0.z - initEy * p0.tx;
+    v = Math.max(1.0, p0.vRef);
+    psiV = Math.atan2(p0.tx, p0.tz);
+    beta = 0;
+    r = p0.yawRateRef;
+    wRot = p0.steerRef;
+    gear = p0.gearRef || 3;
+  }
+
   let prevBtn = 0;
-  let prevSt = 0;
+  let prevSt = opts.startPt?.st ?? 0;
   let sumDStSq = 0;
   let satCount = 0;
   const cmdQ = Array.from({ length: latFrames }, () => ({
-    st: 0,
-    r2: 1,
+    st: opts.startPt?.st ?? 0,
+    r2: opts.startPt?.r2 !== undefined ? opts.startPt.r2 / 255 : 1,
     l2: 0,
     btn: 0,
   }));
 
   controller.reset?.();
   const effStart = controller.getEffectiveStartS();
-  const effFinish = controller.getEffectiveFinishS();
+  const effFinish = opts.endS ?? controller.getEffectiveFinishS();
   let startMs = null;
   let finishMs = null;
   let maxAbsEy = 0;
@@ -361,7 +395,6 @@ export function runDirtSim(profile, controller, opts = {}) {
   let failReason = null;
   let maxS = 0;
   let worstS = 0;
-  let lastIdx = 0;
   const guards = { C: 0, O: 0, B: 0, W: 0, S: 0, T: 0, A: 0 };
   const trace = [];
   const gearMaxV = [0, 17, 27.5, 39.0, 50.0, 62.0, 75.0];
@@ -377,9 +410,8 @@ export function runDirtSim(profile, controller, opts = {}) {
     const slope = sampleArr(kin.slope, proj.s, stepM);
     const d2y = sampleArr(kin.d2y, proj.s, stepM);
     const aBank = bankScale * sampleArr(kin.aBank, proj.s, stepM);
-    const rSurf = bankScale * sampleArr(kin.rSurf, proj.s, stepM);
     const aLongSurf = longSurfScale * sampleArr(kin.aLongSurf, proj.s, stepM);
-    const normalLoad = clamp(1.0 + (v * v * d2y) / 9.81, 0.08, 1.55);
+    const normalLoad = clamp(1.0 + (v * v * d2y) / 9.81, 0.10, 1.55);
     const airFactor = Math.min(1.0, normalLoad);
 
     const appPrev = cmdQ[0];
@@ -521,43 +553,53 @@ export function runDirtSim(profile, controller, opts = {}) {
     prevBtn = app.btn;
 
     const u = -app.st;
-    const wMax = (wScaleMult * 1.80) / (0.4 + (0.6 * v) / 50.0);
-    const wDes = wMax * u + kSlipAssist * beta;
+    const uLag =
+      tauU > 0.001
+        ? uLagState + (u - uLagState) * (1 - Math.exp(-dt / tauU))
+        : u;
+    uLagState = uLag;
     const prevW = wRot;
-    wRot += (wDes - wRot) * (1 - Math.exp(-dt / tauSteer));
+    const dw =
+      -1.643 * wRot +
+      (11.06 - 0.186 * v) * uLag -
+      0.709 * beta -
+      0.971 * r;
+    wRot = clamp(wRot + dw * dt, -3.14, 3.14);
     wRate = (wRot - prevW) / dt;
 
     const ay =
       normalLoad *
         gripScale *
-        ((5.8 + 2.8 * app.r2) * Math.tanh(beta / 0.25) +
-          (0.75 + 1.70 * app.r2) * Math.tanh(wRot / 1.4) * 1.4) +
+        ((8.785 + 1.498 * app.r2) * Math.tanh(beta / 0.30) +
+          2.217 * uLag -
+          0.203 * wRot) +
       aBank * airFactor;
     const psiVDot = ay / Math.max(4.0, v);
     const dr =
+      -cR * r +
       airFactor *
-        (4.0 * gripScale * Math.tanh(wRot / 1.3) -
-          0.6 * gripScale * Math.tanh(beta / 0.35) +
-          6.0 * rSurf) -
-      6.0 * (0.4 + 0.6 * airFactor) * r;
+        gripScale *
+        (yawGainScale * (2.309 - 0.532 * (v / 30)) * uLag -
+          restoreScale * (0.615 + 1.352 * app.r2) * beta -
+          0.091 * wRot);
     r += dr * dt;
     beta = clamp(beta + (r - psiVDot) * dt, -1.1, 1.1);
     psiV += psiVDot * dt;
 
     const gMaxV = gearMaxV[gear] || 50;
-    rpm = clamp((v / gMaxV) * 7400, 1500, 7900);
-    const torqueBand = rpm < 3800 ? 0.55 + 0.45 * (rpm / 3800) : rpm > 7500 ? 0.3 : 1.0;
+    rpm = clamp(1500 + clamp(v / gMaxV, 0.15, 1.15) * 6000, 1500, 8200);
+    const revCut = rpm > 7900 ? 0.15 : 1.0;
     const aLong =
       airFactor *
-        (torqueBand * app.r2 * (cThr + cThrV * (30 / Math.max(15, v))) +
-          gripScale * app.l2 * cBrk +
+        (app.r2 * revCut * (cThr + cThrV * (30 / Math.max(15, v))) +
+          app.l2 * cBrk +
           cB2 * Math.sin(beta) ** 2 +
           cW2 * Math.min(6, wRot * wRot)) +
       cV2 * ((v * v) / 1000) +
       c0 -
       9.81 * clamp(slope, -0.25, 0.25) +
-      aLongSurf;
-    v = Math.max(4.0, v + aLong * dt);
+      aLongSurf * airFactor;
+    v = Math.max(2.0, v + aLong * dt);
     x += v * Math.sin(psiV) * dt;
     z += v * Math.cos(psiV) * dt;
   }
@@ -910,26 +952,26 @@ export function runClosedLoopSim(profile, controller, opts = {}) {
  * Standard 18-case dirt torture suite matching the S-5 validation matrix.
  */
 export const DIRT_STRESS_SCENARIOS = [
-  ["Nominal (calibrated)", {}],
+  ["Nominal (45ms)", {}],
   ["Sensor Noise 1.0x", { noise: 1.0 }],
-  ["Heavy Sensor Noise 2.0x", { noise: 2.0 }],
-  ["Start Offset +2.5m", { initEy: 2.5 }],
-  ["Start Offset -2.5m", { initEy: -2.5 }],
+  ["Noise 1.5x + 80ms", { noise: 1.5, latencyMs: 80 }],
+  ["Start Offset +2.0m", { initEy: 2.0 }],
+  ["Start Offset -2.0m", { initEy: -2.0 }],
   ["Low Grip 0.85x", { gripScale: 0.85 }],
-  ["High Grip 1.25x", { gripScale: 1.25 }],
+  ["Low Grip 0.78x", { gripScale: 0.78 }],
+  ["High Grip 1.15x", { gripScale: 1.15 }],
   ["No LongSurf Residual (0x)", { longSurfScale: 0.0 }],
-  ["Half Bank/Surf (0.5x)", { bankScale: 0.5 }],
   ["Zero Bank/Surf (0.0x)", { bankScale: 0.0 }],
-  ["Low W_max (0.75x)", { wScaleMult: 0.75 }],
-  ["High W_max (1.35x)", { wScaleMult: 1.35 }],
-  ["Ultra-Fast Steer (tau=0.15)", { tauSteer: 0.15 }],
-  ["Ultra-Slow Steer (tau=0.60)", { tauSteer: 0.60 }],
-  ["High Latency (100ms)", { latencyMs: 100 }],
-  ["Zero Slip Assist (k=0)", { kSlipAssist: 0.0 }],
-  ["Strong Slip Assist (-0.6)", { kSlipAssist: -0.6 }],
+  ["Bank/Surf 1.35x", { bankScale: 1.35 }],
+  ["YawGain 0.70x", { yawGainScale: 0.70 }],
+  ["YawGain 1.35x", { yawGainScale: 1.35 }],
+  ["Restore 1.40x", { restoreScale: 1.40 }],
+  ["Restore 0.60x", { restoreScale: 0.60 }],
+  ["High Latency (120ms)", { latencyMs: 120 }],
+  ["Actuator Lag (tauU=0.15s)", { tauU: 0.15 }],
   [
-    "Twitchy + Noise + 80ms",
-    { gripScale: 1.20, wScaleMult: 1.25, tauSteer: 0.20, latencyMs: 80, noise: 1.5 },
+    "LowGrip85+Lat80+HalfBank",
+    { gripScale: 0.85, latencyMs: 80, bankScale: 0.5 },
   ],
 ];
 

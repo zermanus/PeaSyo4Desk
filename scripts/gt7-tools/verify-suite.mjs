@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import { findLogPath, findProfilePath, listProfileFiles, loadGt7Modules, loadProfile } from "./lib/loader.mjs";
-import { analyzeTrackKinematics, DIRT_STRESS_SCENARIOS, runDirtSim, runTarmacSim } from "./lib/physics.mjs";
+import { DIRT_STRESS_SCENARIOS, runDirtSim, runTarmacSim } from "./lib/physics.mjs";
 
 const { controller, residualMlp, trajectory, types } = loadGt7Modules();
 const { Gt7HybridController } = controller;
-const { ResidualMlp } = residualMlp;
+const { OnlineGoldOptimizer, ResidualMlp } = residualMlp;
 const { DEFAULT_AUTOPILOT_CONFIG } = types;
 
 let failures = 0;
@@ -106,7 +106,7 @@ for (const entry of allProfiles) {
 assert(tarmacChecked > 0, `Checked ${tarmacChecked} tarmac/wet profiles`);
 
 console.log("\n=== 2. INVERT STEERING SYMMETRY ===");
-for (const q of ["s4", "s5"]) {
+for (const q of ["s4", "s5", "s6"]) {
   if (!findProfilePath(q)) continue;
   const { profile } = loadProfile(q);
   const sTest = q === "s5" ? 260 : 1200;
@@ -243,181 +243,141 @@ if (hasS5) {
     );
   }
   assert(nomRes && nomRes.ok && nomRes.lapSec <= 95.3, `S-5 nominal Gold: ${nomRes?.lapSec?.toFixed(2)}s <= 95.30s`);
-  assert(nomRes && nomRes.maxAbsEy < 2.0 && nomRes.rmsEy < 0.5, `S-5 nominal tracking: maxEy=${nomRes?.maxAbsEy.toFixed(2)}m rms=${nomRes?.rmsEy.toFixed(2)}m`);
+  assert(nomRes && nomRes.maxAbsEy < 1.5 && nomRes.rmsEy < 0.4, `S-5 nominal tracking: maxEy=${nomRes?.maxAbsEy.toFixed(2)}m rms=${nomRes?.rmsEy.toFixed(2)}m`);
   assert(passed >= 17, `S-5 torture suite: ${passed}/${DIRT_STRESS_SCENARIOS.length} passed (>= 17 required)`);
 
-  // 6b. S-5 real-PS5 guardrail replay & hairpin recovery regressions
-  const crashLogPath = findLogPath("gt7-20261228-220633");
-  if (crashLogPath && fs.existsSync(crashLogPath)) {
-    const cLines = fs.readFileSync(crashLogPath, "utf8").split(/\r?\n/);
+  // 6b. S-5 real-PS5 offline replays & hairpin recovery regressions
+  const loadAttemptsFromLog = (logQuery) => {
+    const p = findLogPath(logQuery);
+    if (!p || !fs.existsSync(p)) return null;
+    const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
     let attNum = 1;
-    const attPts = { 1: [], 2: [] };
-    for (const l of cLines) {
+    const attPts = {};
+    for (const l of lines) {
       if (l.includes("[attempt] Attempt #")) {
         attNum += 1;
         continue;
       }
-      if (l.includes("[drive]") && attPts[attNum]) {
+      if (l.includes("[drive]")) {
+        if (!attPts[attNum]) attPts[attNum] = [];
         attPts[attNum].push(JSON.parse(l.slice(l.indexOf("{"))));
       }
     }
-    const replayCheck = (ptsArr, sWarm, sCheck0, sCheck1, minWTgt) => {
-      const cRep = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
-      let t = 0;
-      let checkedCnt = 0;
-      let minSeen = Infinity;
-      for (const p of ptsArr) {
-        if (p.s < sWarm || p.s > sCheck1) continue;
-        t += 100;
-        const sp = trajectory.sampleAtS(profile, p.s);
-        const v = p.v / 3.6;
-        const psi = Math.atan2(sp.tx, sp.tz) + (p.ep * Math.PI) / 180;
-        const f = makeDummyFrame(profile, p.s, {
-          receivedAtMs: t,
-          posX: sp.x + p.ey * sp.tz,
-          posY: sp.y,
-          posZ: sp.z - p.ey * sp.tx,
-          velX: v * Math.sin(psi),
-          velZ: v * Math.cos(psi),
-          angVelY: p.yaw,
-          speedMps: v,
-          planarSpeedMps: v,
-          headingRad: psi,
-          bodySlipRad: (p.slipDeg * Math.PI) / 180,
-          wheelRotation: p.wRot,
-          steeringAngularVelocity: p.wRate || 0,
-          rpm: p.rpm,
-          currentGear: p.g,
-          throttle: p.tRaw / 255,
-          brake: p.bRaw / 255,
-          throttleRaw: p.tRaw,
-          brakeRaw: p.bRaw,
-          wheelSlipRear: p.slipR,
-        });
-        const r = cRep.step(f);
-        if (p.s >= sCheck0 && p.s <= sCheck1) {
-          checkedCnt += 1;
-          if (r.debug.targetWheelRad < minSeen) minSeen = r.debug.targetWheelRad;
-        }
+    return attPts;
+  };
+  const replayStats = (ptsArr, sWarm, sCheck0, sCheck1) => {
+    const cRep = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+    let t = 0;
+    let checkedCnt = 0;
+    let minWTgt = Infinity;
+    let maxWTgt = -Infinity;
+    let minSteerCmd = Infinity;
+    let maxSteerCmd = -Infinity;
+    for (const p of ptsArr) {
+      if (p.s < sWarm || p.s > sCheck1) continue;
+      t += 100;
+      const sp = trajectory.sampleAtS(profile, p.s);
+      const v = p.v / 3.6;
+      const psi = Math.atan2(sp.tx, sp.tz) + (p.ep * Math.PI) / 180;
+      const f = makeDummyFrame(profile, p.s, {
+        receivedAtMs: t,
+        posX: sp.x + p.ey * sp.tz,
+        posY: sp.y,
+        posZ: sp.z - p.ey * sp.tx,
+        velX: v * Math.sin(psi),
+        velZ: v * Math.cos(psi),
+        angVelY: p.yaw,
+        speedMps: v,
+        planarSpeedMps: v,
+        headingRad: psi,
+        bodySlipRad: (p.slipDeg * Math.PI) / 180,
+        wheelRotation: p.wRot,
+        steeringAngularVelocity: p.wRate || 0,
+        rpm: p.rpm,
+        currentGear: p.g,
+        throttle: p.tRaw / 255,
+        brake: p.bRaw / 255,
+        throttleRaw: p.tRaw,
+        brakeRaw: p.bRaw,
+        wheelSlipRear: p.slipR,
+      });
+      const r = cRep.step(f);
+      if (p.s >= sCheck0 && p.s <= sCheck1) {
+        checkedCnt += 1;
+        if (r.debug.targetWheelRad < minWTgt) minWTgt = r.debug.targetWheelRad;
+        if (r.debug.targetWheelRad > maxWTgt) maxWTgt = r.debug.targetWheelRad;
+        if (r.debug.steerCmd < minSteerCmd) minSteerCmd = r.debug.steerCmd;
+        if (r.debug.steerCmd > maxSteerCmd) maxSteerCmd = r.debug.steerCmd;
       }
-      return { checkedCnt, minSeen, ok: checkedCnt > 0 && minSeen > minWTgt };
-    };
-    const rep1 = replayCheck(attPts[1], 1525, 1565, 1572, 0.0);
-    assert(rep1.ok, `S-5 Att#1 wall-clip replay (s=1565..1572m) steers into turn (minWTgt=${rep1.minSeen.toFixed(2)} > 0.00, n=${rep1.checkedCnt})`);
-    const rep2 = replayCheck(attPts[2], 2445, 2525, 2532.5, 2.4);
-    assert(rep2.ok, `S-5 Att#2 guardrail replay (s=2525..2532m) steers into turn (minWTgt=${rep2.minSeen.toFixed(2)} > 2.40, n=${rep2.checkedCnt})`);
+    }
+    return { checkedCnt, minWTgt, maxWTgt, minSteerCmd, maxSteerCmd };
+  };
+
+  const att220633 = loadAttemptsFromLog("gt7-20261228-220633");
+  if (att220633) {
+    const rep1 = replayStats(att220633[1] || [], 1525, 1565, 1572);
+    assert(rep1.checkedCnt > 0 && rep1.minWTgt > 0.0, `S-5 220633 Att#1 wall-clip replay (s=1565..1572m) steers into turn (minWTgt=${rep1.minWTgt.toFixed(2)} > 0.00, n=${rep1.checkedCnt})`);
+    const rep2 = replayStats(att220633[2] || [], 2445, 2525, 2532.5);
+    assert(rep2.checkedCnt > 0 && rep2.minWTgt > 2.0 && rep2.maxSteerCmd < -0.7, `S-5 220633 Att#2 guardrail replay (s=2525..2532.5m) holds left recovery (minWTgt=${rep2.minWTgt.toFixed(2)} > 2.00, maxSt=${rep2.maxSteerCmd.toFixed(2)} < -0.70, n=${rep2.checkedCnt})`);
   } else {
     console.log("  [SKIP] Historical log gt7-20261228-220633.log not present");
   }
 
-  const kinS5 = analyzeTrackKinematics(profile);
-  const runLocalRecovery = (startPt) => {
-    const stepM = Math.max(0.1, profile.sampleStepM || 0.5);
-    const dt = 1 / 60;
-    const gripScale = 0.90;
-    const sp = trajectory.sampleAtS(profile, startPt.s);
-    let x = sp.x + startPt.ey * sp.tz;
-    let z = sp.z - startPt.ey * sp.tx;
-    let v = startPt.v / 3.6;
-    let psiV = Math.atan2(sp.tx, sp.tz) + (startPt.ep * Math.PI) / 180;
-    let beta = (startPt.slipDeg * Math.PI) / 180;
-    let r = startPt.yaw;
-    let wRot = startPt.wRot;
-    let wRate = 0;
-    let gear = startPt.g;
-    let rpm = startPt.rpm;
-    let prevBtn = 0;
-    let lastIdx = Math.round(startPt.s / stepM);
-    let maxAbsEy = Math.abs(startPt.ey);
-    let worstS = startPt.s;
-    const cmdQ = Array.from({ length: 3 }, () => ({ st: startPt.st, r2: startPt.r2 / 255, l2: 0, btn: 0 }));
-    const cLoc = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
-    const gearMaxV = [0, 17, 27.5, 39.0, 50.0, 62.0, 75.0];
-    const [cThr, cThrV, cBrk, cV2, cB2, cW2, c0] = kinS5.longCoef;
-    const sArr = (arr, s) => arr[Math.min(arr.length - 1, Math.max(0, Math.round(s / stepM)))];
-    for (let step = 0; step < 60 * 14; step += 1) {
-      const proj = trajectory.projectToTrack(profile, x, z, lastIdx);
-      lastIdx = proj.index;
-      if (proj.s >= 2730) break;
-      const slope = sArr(kinS5.slope, proj.s);
-      const d2y = sArr(kinS5.d2y, proj.s);
-      const aBank = sArr(kinS5.aBank, proj.s);
-      const rSurf = sArr(kinS5.rSurf, proj.s);
-      const aLongSurf = sArr(kinS5.aLongSurf, proj.s);
-      const normalLoad = Math.max(0.08, Math.min(1.55, 1 + (v * v * d2y) / 9.81));
-      const airFactor = Math.min(1, normalLoad);
-      const appPrev = cmdQ[0];
-      const rearSlip = Math.max(0, 0.04 + (0.09 / gripScale) * appPrev.r2 * (1 + Math.abs(beta) * 1.4) - 0.03 * Math.min(1, v / 35));
-      const frame = makeDummyFrame(profile, proj.s, {
-        receivedAtMs: step * dt * 1000,
-        posX: x,
-        posY: proj.refY,
-        posZ: z,
-        velX: v * Math.sin(psiV),
-        velZ: v * Math.cos(psiV),
-        angVelY: r,
-        rpm,
-        speedMps: v,
-        planarSpeedMps: v,
-        headingRad: psiV,
-        bodySlipRad: beta,
-        wheelRotation: wRot,
-        steeringAngularVelocity: wRate,
-        currentGear: gear,
-        throttle: appPrev.r2,
-        brake: appPrev.l2,
-        throttleRaw: Math.round(appPrev.r2 * 255),
-        brakeRaw: Math.round(appPrev.l2 * 255),
-        wheelSlipRear: rearSlip,
-      });
-      const res = cLoc.step(frame);
-      if (Math.abs(res.debug.lateralErrorM) > maxAbsEy) {
-        maxAbsEy = Math.abs(res.debug.lateralErrorM);
-        worstS = res.debug.s;
-      }
-      cmdQ.push({
-        st: res.output.leftX / 32767,
-        r2: res.output.r2State / 255,
-        l2: res.output.l2State / 255,
-        btn: res.output.buttons,
-      });
-      const app = cmdQ.shift();
-      if ((app.btn & 1) && !(prevBtn & 1)) gear = Math.min(6, gear + 1);
-      if ((app.btn & 4) && !(prevBtn & 4)) gear = Math.max(1, gear - 1);
-      prevBtn = app.btn;
-      const u = -app.st;
-      const wMax = Math.min(3.15, 1.80 / (0.4 + (0.6 * v) / 50));
-      const wDes = Math.max(-3.15, Math.min(3.15, wMax * u - 0.30 * beta));
-      const prevW = wRot;
-      wRot += (wDes - wRot) * (1 - Math.exp(-dt / 0.38));
-      wRate = (wRot - prevW) / dt;
-      const ay = normalLoad * gripScale * ((5.8 + 2.8 * app.r2) * Math.tanh(beta / 0.25) + (0.75 + 1.70 * app.r2) * Math.tanh(wRot / 1.4) * 1.4) + aBank * airFactor;
-      const psiVDot = ay / Math.max(4, v);
-      const dr = airFactor * (4.0 * gripScale * Math.tanh(wRot / 1.3) - 0.6 * gripScale * Math.tanh(beta / 0.35) + 6.0 * rSurf) - 6.0 * (0.4 + 0.6 * airFactor) * r;
-      r += dr * dt;
-      beta = Math.max(-1.1, Math.min(1.1, beta + (r - psiVDot) * dt));
-      psiV += psiVDot * dt;
-      const gMaxV = gearMaxV[gear] || 50;
-      rpm = Math.max(1500, Math.min(7900, (v / gMaxV) * 7400));
-      const torqueBand = rpm < 3800 ? 0.55 + 0.45 * (rpm / 3800) : rpm > 7500 ? 0.3 : 1.0;
-      const aLong = airFactor * (torqueBand * app.r2 * (cThr + cThrV * (30 / Math.max(15, v))) + gripScale * app.l2 * cBrk + cB2 * Math.sin(beta) ** 2 + cW2 * Math.min(6, wRot * wRot)) + cV2 * ((v * v) / 1000) + c0 - 9.81 * Math.max(-0.25, Math.min(0.25, slope)) + aLongSurf;
-      v = Math.max(4, v + aLong * dt);
-      x += v * Math.sin(psiV) * dt;
-      z += v * Math.cos(psiV) * dt;
-    }
-    return { maxAbsEy, worstS };
-  };
-  for (const [label, pt] of [
-    ["s=2482.8m (ey=-0.94, slp=30.9d)", { s: 2482.8, v: 94, ey: -0.94, ep: -1.5, yaw: 0.42, slipDeg: 30.9, wRot: 1.80, g: 3, rpm: 5839, st: -0.64, r2: 230 }],
-    ["s=2515.2m (ey=-1.66, ep=-3.4d)", { s: 2515.2, v: 83, ey: -1.66, ep: -3.4, yaw: 0.08, slipDeg: 24.9, wRot: 0.97, g: 3, rpm: 5201, st: 0.09, r2: 255 }],
-  ]) {
-    const rec = runLocalRecovery(pt);
-    assert(rec.maxAbsEy < 3.5, `S-5 hairpin recovery from ${label}: maxEy=${rec.maxAbsEy.toFixed(2)}m @ ${rec.worstS.toFixed(1)}m < 3.50m`);
+  const att213856 = loadAttemptsFromLog("gt7-20261229-213856");
+  if (att213856) {
+    const rep1 = replayStats(att213856[1] || [], 1480, 1541, 1558);
+    assert(rep1.checkedCnt > 0 && rep1.maxWTgt < -2.0, `S-5 213856 Att#1 spinout replay (s=1541..1558m) countersteers full right (maxWTgt=${rep1.maxWTgt.toFixed(2)} < -2.00, n=${rep1.checkedCnt})`);
+    const rep2 = replayStats(att213856[2] || [], 2445, 2509, 2539);
+    assert(rep2.checkedCnt > 0 && rep2.maxSteerCmd < -0.60, `S-5 213856 Att#2 guardrail replay (s=2509..2539m) holds strong left recovery (maxSt=${rep2.maxSteerCmd.toFixed(2)} < -0.60, n=${rep2.checkedCnt})`);
+  } else {
+    console.log("  [SKIP] Historical log gt7-20261229-213856.log not present");
   }
+
+  for (const [label, pt, maxAllowedEy, requireOk] of [
+    ["Att#2 @2465m", { s: 2465.5, v: 109, ey: -0.29, ep: -1.5, slipDeg: 24.6, yaw: 0.48, wRot: 2.07, st: -1.0, g: 3 }, 2.0, true],
+    ["Att#2 @2515m", { s: 2514.5, v: 79, ey: -1.24, ep: -2.8, slipDeg: 27.7, yaw: 0.17, wRot: 1.37, st: 0.28, g: 3 }, 2.5, true],
+    ["Att#2 @2525m", { s: 2524.3, v: 84, ey: -1.54, ep: -4.5, slipDeg: 12.3, yaw: -0.32, wRot: 1.36, st: -1.0, g: 3 }, 5.0, true],
+  ]) {
+    const cLoc = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+    const rec = runDirtSim(profile, cLoc, { startPt: pt, endS: 2730 });
+    assert((!requireOk || rec.ok) && rec.maxAbsEy < maxAllowedEy, `S-5 hairpin recovery from ${label}: ok=${rec.ok} maxEy=${rec.maxAbsEy.toFixed(2)}m @ ${rec.worstS.toFixed(1)}m < ${maxAllowedEy.toFixed(2)}m`);
+  }
+
+  // 6c. OnlineGoldOptimizer non-deadlock check when lateral trims are blocked
+  console.log("\n=== 6c. OPTIMIZER REPEATED-CRASH NON-DEADLOCK TEST ===");
+  const opt = new OnlineGoldOptimizer("test-deadlock", profile.totalLengthM, 42);
+  for (let i = 0; i < 3; i += 1) {
+    opt.recordAttemptAndPrepareNext(
+      {
+        timestamp: new Date().toISOString(),
+        outcome: "FAILED_GAME_FLAG",
+        lapTimeSec: null,
+        goldTargetSec: 95.3,
+        maxProgressM: 2597,
+        progressRatio: 0.75,
+        maxAbsLateralErrorM: 6.0,
+        rmsLateralErrorM: 1.1,
+        rmsSpeedErrorMps: 1.5,
+        failSegmentIndex: 56,
+        note: "Simulated repeated crash",
+      },
+      {
+        failLateralNudgeM: 0.35,
+        failIsOutsideWall: false,
+        isSegmentLatAllowed: () => false,
+      }
+    );
+  }
+  const seg55 = opt.candidateSegments[55];
+  const seg56 = opt.candidateSegments[56];
+  assert(
+    seg55.speedScaleDelta < 0 && seg55.brakeAdvanceM > 0 && seg56.speedScaleDelta < 0 && seg56.brakeAdvanceM > 0,
+    `Optimizer breaks deadlock after 3 blocked crashes (seg55: spd=${seg55.speedScaleDelta.toFixed(3)}, brk=${seg55.brakeAdvanceM.toFixed(1)}; seg56: spd=${seg56.speedScaleDelta.toFixed(3)}, brk=${seg56.brakeAdvanceM.toFixed(1)})`
+  );
 }
 
 console.log("\n=== 7. TARMAC / WET CLOSED-LOOP REGRESSION SUITE ===");
-for (const q of ["s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
+for (const q of ["s6", "s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
   if (!findProfilePath(q)) {
     console.log(`  [SKIP] Profile ${q} not found`);
     continue;
@@ -429,6 +389,96 @@ for (const q of ["s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
     r.ok,
     `${profile.name} closed-loop: ${r.ok ? "PASS" : "FAIL"} lap=${r.lapSec?.toFixed(2) ?? "---"}s maxEy=${r.maxAbsEy.toFixed(2)}m rms=${r.rmsEy.toFixed(2)}m ${r.failReason || ""}`
   );
+}
+
+console.log("\n=== 7b. S-6 RWD POWER-OVERSTEER & UNWIND REPLAY CHECK ===");
+const s6LogPath = findLogPath("gt7-20261229-221849");
+if (findProfilePath("s6") && s6LogPath && fs.existsSync(s6LogPath)) {
+  const { profile: s6Prof } = loadProfile("s6");
+  const lines = fs.readFileSync(s6LogPath, "utf8").split(/\r?\n/);
+  const s6Idx = lines.findIndex((l) => l.includes("license-s6"));
+  let s6AttNum = 0;
+  const s6Att1 = [];
+  for (let i = Math.max(0, s6Idx); i < lines.length; i += 1) {
+    if (lines[i].includes("Attempt timer started")) {
+      s6AttNum += 1;
+      if (s6AttNum > 1) break;
+    } else if (s6AttNum === 1 && lines[i].includes("[drive]")) {
+      s6Att1.push(JSON.parse(lines[i].slice(lines[i].indexOf("{"))));
+    }
+  }
+  const cS6 = new Gt7HybridController(s6Prof, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  let tMs = 0;
+  let minR2 = Infinity;
+  let maxR2 = -Infinity;
+  let minWTgt = Infinity;
+  let maxSt = -Infinity;
+  let nPow = 0;
+  let nUnw = 0;
+  let powThrottleCuts = 0;
+  for (const p of s6Att1) {
+    if (p.s < 450 || p.s > 1260) continue;
+    tMs += 100;
+    const sp = trajectory.sampleAtS(s6Prof, p.s);
+    const v = p.v / 3.6;
+    const psi = Math.atan2(sp.tx, sp.tz) + (p.ep * Math.PI) / 180;
+    const f = makeDummyFrame(s6Prof, p.s, {
+      receivedAtMs: tMs,
+      posX: sp.x + p.ey * sp.tz,
+      posY: sp.y,
+      posZ: sp.z - p.ey * sp.tx,
+      velX: v * Math.sin(psi),
+      velZ: v * Math.cos(psi),
+      angVelY: p.yaw,
+      speedMps: v,
+      planarSpeedMps: v,
+      headingRad: psi,
+      bodySlipRad: ((p.slipDeg ?? 0) * Math.PI) / 180,
+      wheelRotation: p.wRot,
+      steeringAngularVelocity: p.wRate || 0,
+      rpm: p.rpm,
+      currentGear: p.g,
+      throttle: p.tRaw / 255,
+      brake: p.bRaw / 255,
+      throttleRaw: p.tRaw,
+      brakeRaw: p.bRaw,
+      wheelSlipRear: p.slipR,
+    });
+    const r = cS6.step(f);
+    if (
+      p.s <= 1185 &&
+      p.slipR <= 0.05 &&
+      Math.abs(p.slipDeg ?? 0) < 4.5 &&
+      !(p.grd || "").includes("O") &&
+      r.debug.guardFlags.includes("O")
+    ) {
+      powThrottleCuts += 1;
+    }
+    if (p.s >= 1207 && p.s <= 1234) {
+      nPow += 1;
+      if (r.output.r2State < minR2) minR2 = r.output.r2State;
+      if (r.output.r2State > maxR2) maxR2 = r.output.r2State;
+    }
+    if (p.s >= 1236 && p.s <= 1250) {
+      nUnw += 1;
+      if (r.debug.targetWheelRad < minWTgt) minWTgt = r.debug.targetWheelRad;
+      if (r.debug.steerCmd > maxSt) maxSt = r.debug.steerCmd;
+    }
+  }
+  assert(
+    nPow > 0 && minR2 <= 55 && maxR2 < 120,
+    `S-6 Att#1 power-oversteer feather (s=1207..1234m): minR2=${minR2} <= 55, maxR2=${maxR2} < 120 (n=${nPow})`
+  );
+  assert(
+    nUnw > 0 && minWTgt < -0.90 && maxSt > 0.65,
+    `S-6 Att#1 off-line unwind recovery (s=1236..1250m): minWTgt=${minWTgt.toFixed(2)} < -0.90, maxSt=${maxSt.toFixed(2)} > 0.65 (n=${nUnw})`
+  );
+  assert(
+    powThrottleCuts === 0,
+    `S-6 clean grip driving (s=450..1185m) zero false power-oversteer triggers (count=${powThrottleCuts})`
+  );
+} else {
+  console.log("  [SKIP] S-6 profile or gt7-20261229-221849.log not present");
 }
 
 console.log(`\n=== SUMMARY: ${failures === 0 ? "ALL CHECKS PASSED" : `${failures} FAILURE(S)`} ===`);

@@ -366,15 +366,35 @@ export class OnlineGoldOptimizer {
               { offset: -1, speedDelta: 0, brakeAdv: 0, latDelta: latNudge },
               { offset: 0, speedDelta: 0, brakeAdv: 0, latDelta: latNudge * 0.85 },
             ];
+        let anyPreLatApplied = false;
         for (const { offset, speedDelta, brakeAdv, latDelta } of trimSteps) {
           const idx = failIdx + offset;
           if (idx >= 0 && idx < this.segmentCount) {
             const appliedLat = allowLatAt(idx) ? latDelta : 0;
+            if (offset <= 0 && Math.abs(appliedLat) > 0.01) {
+              anyPreLatApplied = true;
+            }
             nextSegs[idx] = clampSegmentTrim({
               speedScaleDelta: nextSegs[idx].speedScaleDelta + speedDelta,
               brakeAdvanceM: nextSegs[idx].brakeAdvanceM + brakeAdv,
               lateralOffsetM: nextSegs[idx].lateralOffsetM + appliedLat,
             });
+          }
+        }
+        if (
+          !options?.failIsOutsideWall &&
+          !anyPreLatApplied &&
+          this.consecutiveFailures >= 3
+        ) {
+          for (const offset of [-1, 0]) {
+            const idx = failIdx + offset;
+            if (idx >= 0 && idx < this.segmentCount) {
+              nextSegs[idx] = clampSegmentTrim({
+                speedScaleDelta: nextSegs[idx].speedScaleDelta - 0.02,
+                brakeAdvanceM: nextSegs[idx].brakeAdvanceM + 2.0,
+                lateralOffsetM: nextSegs[idx].lateralOffsetM,
+              });
+            }
           }
         }
         if (

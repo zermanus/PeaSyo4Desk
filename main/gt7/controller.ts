@@ -939,6 +939,67 @@ export class Gt7HybridController {
     return this.segments[idx];
   }
 
+  private computeDirtSteerU(
+    frame: Gt7TelemetryFrame,
+    s: number,
+    effLateralError: number,
+    headingError: number,
+    betaRefNow: number,
+    betaDirt: number,
+    yawDirt: number
+  ): number {
+    const betaAhead = this.sampleArrayAtS(
+      this.demoBetaRef,
+      s + Math.max(8, frame.speedMps * 0.50),
+      0
+    );
+    const eyPredDirt =
+      effLateralError +
+      Math.min(10.0, frame.speedMps * 0.24) * Math.sin(headingError);
+    const kPsi = clamp(0.085 * frame.speedMps, 1.3, 3.0);
+    let dBetaCmd = clamp(
+      -0.110 * eyPredDirt - kPsi * headingError,
+      -0.45,
+      0.45
+    );
+    // Gentle centerline-only pre-transition softening so wide drift recovery
+    // is never crippled when drifting toward the outside wall.
+    if (
+      Math.abs(betaAhead - betaRefNow) > 0.12 &&
+      (betaAhead - betaRefNow) * betaRefNow < 0 &&
+      dBetaCmd * betaRefNow > 0
+    ) {
+      const safeFactor = clamp(1.0 - (Math.abs(eyPredDirt) - 0.8) / 1.0, 0, 1);
+      dBetaCmd *= 1.0 - 0.50 * safeFactor;
+    }
+    const betaCmd = clamp(betaRefNow + dBetaCmd, -0.50, 0.50);
+    const betaErr = betaCmd - betaDirt;
+
+    const sR0 = s + Math.max(2, frame.speedMps * 0.08);
+    const sR1 = s + Math.max(4, frame.speedMps * 0.18);
+    const rRef0 = sampleAtS(this.profile, sR0).yawRateRef;
+    const rRef1 = sampleAtS(this.profile, sR1).yawRateRef;
+    const drRef = clamp((rRef1 - rRef0) / 0.10, -2.5, 2.5);
+    const rDes = clamp(rRef0 + clamp(3.0 * betaErr, -1.40, 1.40), -1.65, 1.65);
+    const rErr = rDes - yawDirt;
+
+    const aVertNow = this.sampleArrayAtS(this.roadVerticalAccel, s, 0);
+    const airScale =
+      aVertNow < -6.5
+        ? clamp(1.0 + (aVertNow + 6.5) / 5.0, 0.35, 1.0)
+        : 1.0;
+
+    // Direct-yaw physics inversion of GT7 4WD dirt ODE:
+    // dr/dt = -0.62*r + cU(v)*u - (0.65 + 1.35*thr)*beta
+    const thrEst = clamp(frame.throttle, 0, 1);
+    const cU = clamp(2.15 - 0.35 * (frame.speedMps / 30.0), 1.15, 2.40);
+    const uEq =
+      (0.62 * rDes + (0.65 + 1.35 * thrEst) * betaDirt + 0.35 * drRef) / cU;
+    const directU =
+      0.25 * clamp(-0.18 * eyPredDirt - 2.0 * headingError, -1.2, 1.2);
+    return uEq + (airScale * (2.4 * rErr + 1.2 * betaErr + directU)) / cU;
+  }
+
   private updateDiagnostics(
     frame: Gt7TelemetryFrame,
     cmdSteer: number,
@@ -1102,20 +1163,42 @@ export class Gt7HybridController {
     const yawOversteerTerm =
       -oversteerSign * clamp(oversteerExcess * 2.4, 0, 1.45);
 
+    const absBodySlip =
+      frame.bodySlipRad !== undefined &&
+      frame.bodySlipRad * frame.angVelY > 0
+        ? Math.abs(frame.bodySlipRad)
+        : 0;
+    // Genuine tarmac/wet RWD power-oversteer: matching chassis slip + active rear wheelspin.
+    // Zero overlap with clean trail-braking rotation (where wheelSlipRear <= 0.02).
+    const isPowerOversteer =
+      frame.speedMps > 8.0 &&
+      absBodySlip > 0.095 &&
+      frame.wheelSlipRear > 0.07;
+
     // Self-verifying quaternion body-slip countersteer: only assists when slip sign agrees with angVelY
     const bodySlipTerm =
       frame.speedMps > 8.0 &&
       frame.bodySlipRad !== undefined &&
       frame.bodySlipRad * frame.angVelY > 0 &&
-      ((isOversteering && Math.abs(frame.bodySlipRad) > 0.13) ||
-        Math.abs(frame.bodySlipRad) > 0.18)
+      ((isOversteering && absBodySlip > 0.13) ||
+        absBodySlip > 0.18 ||
+        isPowerOversteer)
         ? -Math.sign(frame.bodySlipRad) *
-          clamp((Math.abs(frame.bodySlipRad) - 0.13) * 2.0, 0, 0.90)
+          clamp(
+            (absBodySlip - (isPowerOversteer ? 0.095 : 0.13)) *
+              (isPowerOversteer ? 2.4 : 2.0),
+            0,
+            1.0
+          )
         : 0;
 
+    const effOversteerExcess = Math.max(
+      oversteerExcess,
+      isPowerOversteer ? (absBodySlip - 0.095) * 2.0 : 0
+    );
     const stabilityBlend =
-      oversteerExcess > 0
-        ? clamp(1.0 - oversteerExcess * 2.2, 0.15, 1.0)
+      effOversteerExcess > 0
+        ? clamp(1.0 - effOversteerExcess * 2.2, 0.15, 1.0)
         : 1.0;
 
     // Mild high-speed DualSense steering boost (DualSense damps stick at high speed)
@@ -1141,7 +1224,7 @@ export class Gt7HybridController {
         : 0;
     const slipSanFade = clamp(1.0 - (cornerBodySlip - 0.10) / 0.10, 0, 1);
     const sanFade =
-      oversteerExcess > 0
+      effOversteerExcess > 0
         ? 0
         : Math.min(
             clamp(1.0 - (excessCornerYaw - 0.08) / 0.14, 0, 1),
@@ -1172,7 +1255,7 @@ export class Gt7HybridController {
     let yawDirt = frame.angVelY;
     let wRefDirt = pLead.steerRef;
     if (lf >= 0.01) {
-      const sBeta = proj.s + Math.max(2, frame.speedMps * 0.18);
+      const sBeta = proj.s + Math.max(2, frame.speedMps * 0.15);
       betaRefNow = this.sampleArrayAtS(this.demoBetaRef, sBeta, 0);
       const rawBeta = frame.bodySlipRad ?? betaRefNow;
       const alphaDirt = 1 - Math.exp(-stepDt / 0.030);
@@ -1217,7 +1300,7 @@ export class Gt7HybridController {
         ? this.prevCmdHistory[2]
         : -this.prevCmdHistory[2];
 
-      // Compute Smith Predictor model parameters (blended cleanly by lf).
+      // Compute tarmac Smith Predictor state only when tarmac blend is active.
       const wModelMaxTarmac = estimateDualSenseMaxWheelRad(frame.speedMps);
       const wModelInputTarmac =
         wModelMaxTarmac *
@@ -1229,35 +1312,17 @@ export class Gt7HybridController {
         0.80
       );
 
-      const wModelMaxDirt = clamp(
-        1.80 / (0.4 + (0.6 * frame.speedMps) / 50.0),
-        1.45,
-        3.20
-      );
-      const wModelInputDirt = wModelMaxDirt * prevAppliedU - 0.30 * betaDirt;
-      const tauModelDirt = 0.38;
-
-      const wModelInput =
-        lf < 0.01
-          ? wModelInputTarmac
-          : lf >= 0.99
-          ? wModelInputDirt
-          : wModelInputTarmac + (wModelInputDirt - wModelInputTarmac) * lf;
-      const tauModel =
-        lf < 0.01
-          ? tauModelTarmac
-          : lf >= 0.99
-          ? tauModelDirt
-          : tauModelTarmac + (tauModelDirt - tauModelTarmac) * lf;
-
-      this.wheelModelLagRad +=
-        (wModelInput - this.wheelModelLagRad) *
-        (1 - Math.exp(-stepDt / tauModel));
-      const rawResidual = frame.wheelRotation - this.wheelModelLagRad;
-      this.wheelSlowResidualRad +=
-        (rawResidual - this.wheelSlowResidualRad) *
-        (1 - Math.exp(-stepDt / 0.35));
-      const wSlowResidual = clamp(this.wheelSlowResidualRad, -1.2, 1.2);
+      let wSlowResidual = clamp(this.wheelSlowResidualRad, -1.2, 1.2);
+      if (lf < 0.99) {
+        this.wheelModelLagRad +=
+          (wModelInputTarmac - this.wheelModelLagRad) *
+          (1 - Math.exp(-stepDt / tauModelTarmac));
+        const rawResidual = frame.wheelRotation - this.wheelModelLagRad;
+        this.wheelSlowResidualRad +=
+          (rawResidual - this.wheelSlowResidualRad) *
+          (1 - Math.exp(-stepDt / 0.35));
+        wSlowResidual = clamp(this.wheelSlowResidualRad, -1.2, 1.2);
+      }
 
       let uTarmac = 0;
       let targetWheelTarmac = 0;
@@ -1312,7 +1377,7 @@ export class Gt7HybridController {
           guardedLeadSteer = effectiveLeadSteer * insideScale;
           antiCurbActive = true;
         }
-        if (oversteerExcess > 0.04) {
+        if (effOversteerExcess > 0.04) {
           guardedLeadSteer *= stabilityBlend;
         }
 
@@ -1328,11 +1393,13 @@ export class Gt7HybridController {
           1.30
         );
         const rawBaseWheelCorr = 1.40 * baseCorrection;
-        const isUnwindingLead =
-          Math.abs(guardedLeadSteer) > maxWheelDelta &&
-          rawBaseWheelCorr * guardedLeadSteer < 0;
+        const isUnwindingLead = rawBaseWheelCorr * guardedLeadSteer < 0;
+        const unwindAuthority =
+          0.35 +
+          clamp((Math.abs(eyPred) - 0.8) / 1.4, 0, 1) *
+            Math.max(0, maxWheelDelta - 0.35);
         const effMaxWheelDelta = isUnwindingLead
-          ? Math.max(maxWheelDelta, Math.abs(guardedLeadSteer) + 0.35)
+          ? Math.max(maxWheelDelta, Math.abs(guardedLeadSteer) + unwindAuthority)
           : maxWheelDelta;
         const wheelCorrection =
           clamp(rawBaseWheelCorr, -effMaxWheelDelta, effMaxWheelDelta) +
@@ -1355,95 +1422,21 @@ export class Gt7HybridController {
       let uDirt = 0;
       let targetWheelDirt = 0;
       if (lf >= 0.01) {
-        // Cascaded rally drift steering:
-        // Outer loop (ey, ep) -> desired body sideslip betaCmd around demo betaRef
-        // Inner loop (betaErr, yawErr) -> target steering wheel angle
-        // Actuator loop: dirt-calibrated Smith Predictor + pole-placement model lead
-        const betaAhead = this.sampleArrayAtS(
-          this.demoBetaRef,
-          proj.s + Math.max(8, frame.speedMps * 0.50),
-          0
+        uDirt = this.computeDirtSteerU(
+          frame,
+          proj.s,
+          effLateralError,
+          headingError,
+          betaRefNow,
+          betaDirt,
+          yawDirt
         );
-        const kPsi = clamp(0.080 * frame.speedMps, 1.2, 2.9);
-        const eyPredDirt =
-          effLateralError +
-          Math.min(10.0, frame.speedMps * 0.24) * Math.sin(headingError);
-        let dBetaCmd = clamp(
-          -0.095 * eyPredDirt - kPsi * headingError,
-          -0.44,
-          0.44
+        const wModelMaxDirt = clamp(
+          1.80 / (0.4 + (0.6 * frame.speedMps) / 50.0),
+          1.45,
+          3.20
         );
-        if (
-          Math.abs(betaAhead - betaRefNow) > 0.12 &&
-          (betaAhead - betaRefNow) * betaRefNow < 0 &&
-          dBetaCmd * betaRefNow > 0
-        ) {
-          dBetaCmd *= 0.35;
-        }
-        // When cutting moderately inside an upcoming tight hairpin entry, soften
-        // opposite body-slip correction so we do not throw the car wide off the
-        // hairpin exit 30m later (release if deeply inside >= 3.2m).
-        const hairpinCurv =
-          Math.abs(p12.curvature) > Math.abs(proj.curvature)
-            ? p12.curvature
-            : proj.curvature;
-        const insideHairpinEntry =
-          Math.abs(hairpinCurv) > 0.012 &&
-          Math.abs(effLateralError) < 3.2 &&
-          eyPredDirt * hairpinCurv > 0 &&
-          dBetaCmd * hairpinCurv < 0;
-        if (insideHairpinEntry) {
-          dBetaCmd *= 0.62;
-        }
-        const betaCmd = clamp(betaRefNow + dBetaCmd, -0.52, 0.52);
-
-        const betaErr = betaCmd - betaDirt;
-        const rRefLead = sampleAtS(
-          this.profile,
-          proj.s + Math.max(2, frame.speedMps * 0.10)
-        ).yawRateRef;
-        const rDes = rRefLead + clamp(3.0 * betaErr, -1.2, 1.2);
-        const rErr = rDes - yawDirt;
-
-        const aVertNow = this.sampleArrayAtS(this.roadVerticalAccel, proj.s, 0);
-        const airScale =
-          aVertNow < -6.5
-            ? clamp(1.0 + (aVertNow + 6.5) / 5.0, 0.35, 1.0)
-            : 1.0;
-
-        const baseDirectW =
-          0.40 * clamp(-0.22 * eyPredDirt - 2.4 * headingError, -1.5, 1.5);
-        const wideDirectW =
-          !insideHairpinEntry && Math.abs(eyPredDirt) > 1.8
-            ? clamp(
-                -0.48 * (Math.abs(eyPredDirt) - 1.8) * Math.sign(eyPredDirt),
-                -1.35,
-                1.35
-              )
-            : 0;
-        const directW = baseDirectW + wideDirectW;
-        const excessSameDir =
-          wRefDirt !== 0 ? Math.sign(wRefDirt) * (betaDirt - betaCmd) : 0;
-        const wDir = Math.sign(wRefDirt);
-        const driftingOutside = wDir !== 0 && -wDir * eyPredDirt > 0.70;
-        const minKeep =
-          driftingOutside && Math.abs(betaDirt) < 0.62 ? 0.72 : 0.0;
-        const wRefScale =
-          excessSameDir > 0.08
-            ? clamp(1.0 - (excessSameDir - 0.08) / 0.20, minKeep, 1.0)
-            : 1.0;
-        targetWheelDirt = clamp(
-          wRefDirt * wRefScale +
-            airScale * (3.4 * betaErr + 1.25 * rErr + directW),
-          -4.0,
-          4.0
-        );
-
-        const wModelDesired = targetWheelDirt - wSlowResidual;
-        const wWithLead =
-          wModelDesired +
-          1.15 * clamp(wModelDesired - this.wheelModelLagRad, -2.0, 2.0);
-        uDirt = (wWithLead + 0.30 * betaDirt) / wModelMaxDirt;
+        targetWheelDirt = clamp(uDirt * wModelMaxDirt, -4.0, 4.0);
         if (lf >= 0.99) {
           antiCurbActive = false;
         }
@@ -1463,38 +1456,16 @@ export class Gt7HybridController {
           : targetWheelTarmac + (targetWheelDirt - targetWheelTarmac) * lf;
       steerDesired = (uFinal + deltaSteerMlp) * this.config.steeringGain;
     } else if (isLooseControl) {
-      const betaAhead = this.sampleArrayAtS(
-        this.demoBetaRef,
-        proj.s + Math.max(8, frame.speedMps * 0.50),
-        0
+      const uDirt = this.computeDirtSteerU(
+        frame,
+        proj.s,
+        effLateralError,
+        headingError,
+        betaRefNow,
+        betaDirt,
+        yawDirt
       );
-      const kPsi = clamp(0.080 * frame.speedMps, 1.2, 2.9);
-      const eyPredDirt =
-        effLateralError +
-        Math.min(10.0, frame.speedMps * 0.24) * Math.sin(headingError);
-      let dBetaCmd = clamp(
-        -0.095 * eyPredDirt - kPsi * headingError,
-        -0.44,
-        0.44
-      );
-      if (
-        Math.abs(betaAhead - betaRefNow) > 0.12 &&
-        (betaAhead - betaRefNow) * betaRefNow < 0 &&
-        dBetaCmd * betaRefNow > 0
-      ) {
-        dBetaCmd *= 0.35;
-      }
-      const betaCmd = clamp(betaRefNow + dBetaCmd, -0.52, 0.52);
-      const betaErr = betaCmd - betaDirt;
-      const rRefLead = sampleAtS(
-        this.profile,
-        proj.s + Math.max(2, frame.speedMps * 0.10)
-      ).yawRateRef;
-      const rErr = rRefLead + clamp(3.0 * betaErr, -1.2, 1.2) - yawDirt;
-      const ffSteer = lookaheadCurv * 44.0;
-      steerDesired =
-        (ffSteer + 1.4 * betaErr + 0.55 * rErr + deltaSteerMlp) *
-        this.config.steeringGain;
+      steerDesired = (uDirt + deltaSteerMlp) * this.config.steeringGain;
     } else {
       const ffSteer = lookaheadCurv * 44.0;
       steerDesired =
@@ -1936,16 +1907,23 @@ export class Gt7HybridController {
         softTcsActive = true;
       }
 
-      // Smooth oversteer throttle feathering (settles rear without lift-off snap)
+      // Smooth oversteer throttle feathering (settles rear without lift-off snap).
+      // Couples body slip with active rear wheelspin so high-power RWD cars catch
+      // power-oversteer early (>4.9 deg + >7% rear slip) without touching clean
+      // trail-braking or grip exits.
       const slipOversteerExcess =
-        frame.bodySlipRad !== undefined &&
-        frame.bodySlipRad * frame.angVelY > 0 &&
-        Math.abs(frame.bodySlipRad) > 0.17
-          ? Math.abs(frame.bodySlipRad) - 0.17
+        absBodySlip > 0.17 ? absBodySlip - 0.17 : 0;
+      const powerOversteerSev =
+        absBodySlip > 0.085 && frame.wheelSlipRear > 0.07
+          ? (absBodySlip - 0.085) * 3.2 + (frame.wheelSlipRear - 0.07) * 4.5
           : 0;
-      const effOvFeather = Math.max(oversteerExcess, slipOversteerExcess * 1.6);
-      if (effOvFeather > 0.12 && throttleCmd > 0.25) {
-        const maxOvThrottle = clamp(1.0 - effOvFeather * 1.8, 0.25, 1.0);
+      const effOvFeather = Math.max(
+        oversteerExcess,
+        slipOversteerExcess * 1.6,
+        powerOversteerSev
+      );
+      if (effOvFeather > 0.12 && throttleCmd > 0.20) {
+        const maxOvThrottle = clamp(1.0 - effOvFeather * 1.8, 0.18, 1.0);
         if (throttleCmd > maxOvThrottle) {
           oversteerFeatherActive = true;
         }

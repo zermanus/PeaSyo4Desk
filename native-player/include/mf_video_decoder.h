@@ -114,6 +114,7 @@ private:
     std::deque<PendingSample> sampleQueue_;
     std::vector<uint8_t> cachedConfig_;
     bool awaitingKeyFrame_ = true;
+    bool reportedGpuSubmitFailure_ = false;
 
     std::thread decodeThread_;
     std::atomic<bool> running_{false};

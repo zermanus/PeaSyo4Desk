@@ -141,11 +141,25 @@ struct VSOut {
 };
 
 VSOut main(uint vid : SV_VertexID) {
+    static const float2 kPositions[6] = {
+        float2(-1.0,  1.0),
+        float2( 1.0,  1.0),
+        float2(-1.0, -1.0),
+        float2(-1.0, -1.0),
+        float2( 1.0,  1.0),
+        float2( 1.0, -1.0),
+    };
+    static const float2 kUvs[6] = {
+        float2(0.0, 0.0),
+        float2(1.0, 0.0),
+        float2(0.0, 1.0),
+        float2(0.0, 1.0),
+        float2(1.0, 0.0),
+        float2(1.0, 1.0),
+    };
     VSOut o;
-    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
-    o.pos = float4(pos * posScale, 0.0, 1.0);
-    float2 rawUv = float2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
-    o.uv = rawUv * uvScale + uvOffset;
+    o.pos = float4(kPositions[vid] * posScale, 0.0, 1.0);
+    o.uv = kUvs[vid] * uvScale + uvOffset;
     return o;
 }
 )";
@@ -438,12 +452,197 @@ bool D3D11Renderer::testShaderCompilation(std::string& errorOut) {
     return true;
 }
 
+bool D3D11Renderer::testNv12RenderReadback(std::string& detailOut) {
+    D3D11Renderer r;
+    VideoStreamConfig cfg;
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.fps = 60;
+    cfg.codec = VideoCodec::H264;
+    if (!r.initDevice(cfg, detailOut)) {
+        return false;
+    }
+
+    constexpr uint32_t kW = 64;
+    constexpr uint32_t kH = 64;
+    constexpr size_t kYSize = kW * kH;
+    constexpr size_t kUvSize = kW * (kH / 2);
+
+    std::vector<uint8_t> slice0(kYSize + kUvSize, 0);
+    std::vector<uint8_t> slice1(kYSize + kUvSize, 0);
+    std::fill_n(slice1.data(), kYSize, static_cast<uint8_t>(180));
+    for (size_t i = 0; i < kUvSize; i += 2) {
+        slice1[kYSize + i] = 70;
+        slice1[kYSize + i + 1] = 200;
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc = {};
+    srcDesc.Width = kW;
+    srcDesc.Height = kH;
+    srcDesc.MipLevels = 1;
+    srcDesc.ArraySize = 2;
+    srcDesc.Format = DXGI_FORMAT_NV12;
+    srcDesc.SampleDesc.Count = 1;
+    srcDesc.Usage = D3D11_USAGE_DEFAULT;
+    srcDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initData[2] = {};
+    initData[0].pSysMem = slice0.data();
+    initData[0].SysMemPitch = kW;
+    initData[1].pSysMem = slice1.data();
+    initData[1].SysMemPitch = kW;
+
+    ComPtr<ID3D11Texture2D> srcTex;
+    HRESULT hr = r.device_->CreateTexture2D(&srcDesc, initData, srcTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(NV12 array) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    if (!r.submitDecodedGpuFrame(srcTex.Get(), 1, kW, kH, kW, kH, 0, 0, DXGI_FORMAT_NV12, 0, 0, 0)) {
+        detailOut = "submitDecodedGpuFrame returned false";
+        r.shutdown();
+        return false;
+    }
+
+    int slotIdx = r.latestSlot_.load();
+    if (slotIdx < 0 || !r.slots_[slotIdx].srvY || !r.slots_[slotIdx].srvUV) {
+        detailOut = "Submitted NV12 slot missing SRVs";
+        r.shutdown();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC rtDesc = {};
+    rtDesc.Width = kW;
+    rtDesc.Height = kH;
+    rtDesc.MipLevels = 1;
+    rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> rtTex;
+    hr = r.device_->CreateTexture2D(&rtDesc, nullptr, rtTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(RT) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    ComPtr<ID3D11RenderTargetView> rtView;
+    hr = r.device_->CreateRenderTargetView(rtTex.Get(), nullptr, rtView.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateRenderTargetView failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stageDesc = rtDesc;
+    stageDesc.Usage = D3D11_USAGE_STAGING;
+    stageDesc.BindFlags = 0;
+    stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ComPtr<ID3D11Texture2D> stageTex;
+    hr = r.device_->CreateTexture2D(&stageDesc, nullptr, stageTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(staging) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    VideoConstantBuffer cb = {};
+    cb.uvScale[0] = 1.0f;
+    cb.uvScale[1] = 1.0f;
+    cb.uvOffset[0] = 0.0f;
+    cb.uvOffset[1] = 0.0f;
+    cb.posScale[0] = 0.5f;
+    cb.posScale[1] = 1.0f;
+    cb.brightness = 1.0f;
+
+    uint8_t center[4] = {};
+    uint8_t bar[4] = {};
+    bool mappedOk = false;
+
+    {
+        std::lock_guard<std::mutex> ctxLock(r.contextMutex_);
+        D3D11_MAPPED_SUBRESOURCE cbMap = {};
+        if (SUCCEEDED(r.context_->Map(r.videoCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap))) {
+            std::memcpy(cbMap.pData, &cb, sizeof(cb));
+            r.context_->Unmap(r.videoCB_.Get(), 0);
+        } else {
+            detailOut = "Map(videoCB) failed";
+            r.shutdown();
+            return false;
+        }
+
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        ID3D11RenderTargetView* rtvPtr = rtView.Get();
+        r.context_->OMSetRenderTargets(1, &rtvPtr, nullptr);
+        r.context_->ClearRenderTargetView(rtvPtr, black);
+
+        D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f };
+        r.context_->RSSetViewports(1, &vp);
+        r.context_->RSSetState(r.rasterizerState_.Get());
+
+        r.context_->IASetInputLayout(nullptr);
+        r.context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        r.context_->VSSetShader(r.videoVS_.Get(), nullptr, 0);
+        r.context_->VSSetConstantBuffers(0, 1, r.videoCB_.GetAddressOf());
+        r.context_->PSSetShader(r.nv12PS_.Get(), nullptr, 0);
+        r.context_->PSSetConstantBuffers(0, 1, r.videoCB_.GetAddressOf());
+        ID3D11ShaderResourceView* srvs[2] = { r.slots_[slotIdx].srvY.Get(), r.slots_[slotIdx].srvUV.Get() };
+        r.context_->PSSetShaderResources(0, 2, srvs);
+        r.context_->PSSetSamplers(0, 1, r.linearSampler_.GetAddressOf());
+        r.context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        r.context_->Draw(6, 0);
+
+        ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+        r.context_->PSSetShaderResources(0, 2, nullSrvs);
+        r.context_->OMSetRenderTargets(0, nullptr, nullptr);
+
+        r.context_->CopyResource(stageTex.Get(), rtTex.Get());
+
+        D3D11_MAPPED_SUBRESOURCE readMap = {};
+        hr = r.context_->Map(stageTex.Get(), 0, D3D11_MAP_READ, 0, &readMap);
+        if (SUCCEEDED(hr) && readMap.pData) {
+            const uint8_t* base = static_cast<const uint8_t*>(readMap.pData);
+            const uint8_t* row32 = base + static_cast<size_t>(32) * readMap.RowPitch;
+            std::memcpy(center, row32 + 32 * 4, 4);
+            std::memcpy(bar, row32 + 4 * 4, 4);
+            r.context_->Unmap(stageTex.Get(), 0);
+            mappedOk = true;
+        }
+    }
+
+    r.shutdown();
+
+    if (!mappedOk) {
+        detailOut = formatHr("Map(staging) failed", hr);
+        return false;
+    }
+
+    char buf[160] = {};
+    std::snprintf(
+        buf, sizeof(buf),
+        "center=(%u,%u,%u,%u) letterbox=(%u,%u,%u,%u)",
+        center[0], center[1], center[2], center[3],
+        bar[0], bar[1], bar[2], bar[3]
+    );
+    detailOut = buf;
+
+    const bool centerOk = (center[0] >= 245 && center[1] >= 145 && center[1] <= 185 &&
+                           center[2] >= 50 && center[2] <= 90 && center[3] == 255);
+    const bool barOk = (bar[0] == 0 && bar[1] == 0 && bar[2] == 0 && bar[3] == 255);
+    return centerOk && barOk;
+}
+
 bool D3D11Renderer::initDevice(const VideoStreamConfig& config, std::string& errorOut) {
     config_ = config;
     allowTearing_.store(config.allowTearing);
     hudVisible_.store(config.showHud);
     fullscreen_.store(config.fullscreen);
-    videoFormat_.store(static_cast<int32_t>(config.codec == VideoCodec::H265_HDR ? VideoFormatMode::Default : config.videoFormat));
     videoFormat_.store(static_cast<int32_t>(config.videoFormat));
     brightness_.store(std::clamp(config.brightness, 0.25f, 2.0f));
 
@@ -539,6 +738,14 @@ bool D3D11Renderer::compileShaders(std::string& errorOut) {
     sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
     hr = device_->CreateSamplerState(&sampDesc, linearSampler_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) { errorOut = formatHr("CreateSamplerState failed", hr); return false; }
+
+    D3D11_RASTERIZER_DESC rsDesc = {};
+    rsDesc.FillMode = D3D11_FILL_SOLID;
+    rsDesc.CullMode = D3D11_CULL_NONE;
+    rsDesc.FrontCounterClockwise = FALSE;
+    rsDesc.DepthClipEnable = FALSE;
+    hr = device_->CreateRasterizerState(&rsDesc, rasterizerState_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) { errorOut = formatHr("CreateRasterizerState failed", hr); return false; }
 
     D3D11_BUFFER_DESC cbDesc = {};
     cbDesc.ByteWidth = sizeof(VideoConstantBuffer);
@@ -702,26 +909,23 @@ bool D3D11Renderer::submitDecodedGpuFrame(
         targetSlot = (lastRenderedSlot_ == 0) ? 1 : 0;
     }
 
+    ComPtr<ID3D11Device> srcDev;
+    srcTex->GetDevice(srcDev.GetAddressOf());
+    const bool sameDevice = (srcDev.Get() == device_.Get());
+
     {
         std::lock_guard<std::mutex> ctxLock(contextMutex_);
         if (!ensureStagingSlot(targetSlot, codedW, codedH, fmt)) {
             return false;
         }
 
-        D3D11_BOX box = {};
-        box.left = 0;
-        box.top = 0;
-        box.front = 0;
-        box.right = codedW;
-        box.bottom = codedH;
-        box.back = 1;
         context_->CopySubresourceRegion(
             slots_[targetSlot].texture.Get(),
             0,
             0, 0, 0,
             srcTex,
             subresourceIdx,
-            &box
+            nullptr
         );
         context_->Flush();
     }
@@ -743,6 +947,8 @@ bool D3D11Renderer::submitDecodedGpuFrame(
         }
         latestSlot_.store(targetSlot);
         lastWrittenSlot_ = targetSlot;
+        lastSubmitGpu_ = true;
+        lastSubmitSameDevice_ = sameDevice;
         pendingPresentedSeq_ += 1;
         hasNewFrame_.store(true);
     }
@@ -813,6 +1019,8 @@ bool D3D11Renderer::submitCpuNv12Frame(
         }
         latestSlot_.store(targetSlot);
         lastWrittenSlot_ = targetSlot;
+        lastSubmitGpu_ = false;
+        lastSubmitSameDevice_ = true;
         pendingPresentedSeq_ += 1;
         hasNewFrame_.store(true);
     }
@@ -933,7 +1141,7 @@ void D3D11Renderer::applyWindowStyle(bool fullscreen) {
     fullscreen_.store(fullscreen);
 }
 
-void D3D11Renderer::renderFrame(int slotIdx) {
+void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
     if (!swapChain_ || !rtv_ || slotIdx < 0 || slotIdx > 1) {
         return;
     }
@@ -942,6 +1150,8 @@ void D3D11Renderer::renderFrame(int slotIdx) {
     int64_t decodeDoneQpc = 0;
     uint32_t codedW = 1, codedH = 1, displayW = 1, displayH = 1, cropLeft = 0, cropTop = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_NV12;
+    bool submitGpu = false;
+    bool submitSameDev = true;
     ComPtr<ID3D11ShaderResourceView> srvY, srvUV;
 
     {
@@ -961,6 +1171,8 @@ void D3D11Renderer::renderFrame(int slotIdx) {
         fmt = slot.format;
         pushedAtQpc = slot.pushedAtQpc;
         decodeDoneQpc = slot.decodeDoneQpc;
+        submitGpu = lastSubmitGpu_;
+        submitSameDev = lastSubmitSameDevice_;
         lastRenderedSlot_ = slotIdx;
     }
 
@@ -1015,6 +1227,7 @@ void D3D11Renderer::renderFrame(int slotIdx) {
 
         D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(vpW), static_cast<float>(vpH), 0.0f, 1.0f };
         context_->RSSetViewports(1, &vp);
+        context_->RSSetState(rasterizerState_.Get());
 
         context_->IASetInputLayout(nullptr);
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1026,7 +1239,7 @@ void D3D11Renderer::renderFrame(int slotIdx) {
         context_->PSSetShaderResources(0, 2, srvs);
         context_->PSSetSamplers(0, 1, linearSampler_.GetAddressOf());
         context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-        context_->Draw(3, 0);
+        context_->Draw(6, 0);
 
         ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
         context_->PSSetShaderResources(0, 2, nullSrvs);
@@ -1048,9 +1261,10 @@ void D3D11Renderer::renderFrame(int slotIdx) {
     }
 
     int64_t presentEndQpc = queryQpcNow();
-    uint64_t totalPresented = presentedFrames_.fetch_add(1) + 1;
+    uint64_t totalPresented = presentedFrames_.load();
+    if (isNewFrame || totalPresented == 0) {
+        totalPresented = presentedFrames_.fetch_add(1) + 1;
 
-    {
         std::lock_guard<std::mutex> sl(statsMutex_);
         if (decodeDoneQpc > 0) {
             renderEma_.push(qpcDeltaMs(decodeDoneQpc, presentEndQpc));
@@ -1075,7 +1289,20 @@ void D3D11Renderer::renderFrame(int slotIdx) {
 
     if (totalPresented == 1 && !firstFrameSent_.exchange(true)) {
         if (callbacks_.onFirstFramePresented) {
-            callbacks_.onFirstFramePresented();
+            char diag[192] = {};
+            std::snprintf(
+                diag, sizeof(diag),
+                "path=%s sameDev=%d fmt=%u coded=%ux%u disp=%ux%u crop=%u,%u vp=%ux%u vrr=%d",
+                submitGpu ? "gpu" : "cpu",
+                submitSameDev ? 1 : 0,
+                static_cast<unsigned>(fmt),
+                codedW, codedH,
+                displayW, displayH,
+                cropLeft, cropTop,
+                vpW, vpH,
+                useTearing ? 1 : 0
+            );
+            callbacks_.onFirstFramePresented(diag);
         }
     }
 }
@@ -1270,6 +1497,7 @@ void D3D11Renderer::shutdown() {
     hudPS_.Reset();
     hudVS_.Reset();
     videoCB_.Reset();
+    rasterizerState_.Reset();
     linearSampler_.Reset();
     p010PS_.Reset();
     nv12PS_.Reset();
@@ -1397,7 +1625,11 @@ void D3D11Renderer::presentThreadMain() {
             }
         }
         if (pendingFocus_.exchange(false)) {
-            ShowWindow(hwnd_, SW_RESTORE);
+            if (IsIconic(hwnd_)) {
+                ShowWindow(hwnd_, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd_, SW_SHOW);
+            }
             SetForegroundWindow(hwnd_);
             SetFocus(hwnd_);
         }
@@ -1406,15 +1638,18 @@ void D3D11Renderer::presentThreadMain() {
         uint32_t rh = pendingResizeH_.exchange(0);
         if (rw > 0 && rh > 0) {
             resizeSwapChain(rw, rh);
+            needsRedraw_.store(true);
         }
 
-        if (hasNewFrame_.exchange(false)) {
+        bool isNew = hasNewFrame_.exchange(false);
+        bool redraw = needsRedraw_.exchange(false);
+        if (isNew || redraw) {
             if (waitableObject_) {
                 WaitForSingleObjectEx(waitableObject_, 16, TRUE);
             }
             int slot = latestSlot_.load();
             if (slot >= 0) {
-                renderFrame(slot);
+                renderFrame(slot, isNew);
             }
             continue;
         }
@@ -1474,6 +1709,15 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_ERASEBKGND:
             return 1;
 
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            needsRedraw_.store(true);
+            if (frameReadyEvent_) SetEvent(frameReadyEvent_);
+            return 0;
+        }
+
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if ((lParam & (1 << 30)) != 0) return 0; // ignore auto-repeat
@@ -1484,6 +1728,7 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             if (wParam == VK_F3) {
                 bool next = !hudVisible_.load();
                 hudVisible_.store(next);
+                needsRedraw_.store(true);
                 if (callbacks_.onHudToggled) callbacks_.onHudToggled(next);
                 if (frameReadyEvent_) SetEvent(frameReadyEvent_);
                 return 0;
@@ -1630,6 +1875,7 @@ void D3D11Renderer::emitTouchState() {
 
 void D3D11Renderer::setHudVisible(bool visible) {
     hudVisible_.store(visible);
+    needsRedraw_.store(true);
     if (frameReadyEvent_) SetEvent(frameReadyEvent_);
 }
 
@@ -1645,11 +1891,13 @@ void D3D11Renderer::setAllowTearing(bool allow) {
 
 void D3D11Renderer::setVideoFormat(VideoFormatMode mode) {
     videoFormat_.store(static_cast<int32_t>(mode));
+    needsRedraw_.store(true);
     if (frameReadyEvent_) SetEvent(frameReadyEvent_);
 }
 
 void D3D11Renderer::setBrightness(float brightness) {
     brightness_.store(std::clamp(brightness, 0.25f, 2.0f));
+    needsRedraw_.store(true);
     if (frameReadyEvent_) SetEvent(frameReadyEvent_);
 }
 

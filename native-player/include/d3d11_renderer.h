@@ -35,7 +35,7 @@ struct D3D11RendererCallbacks {
     std::function<void(bool)> onHudToggled;
     std::function<void()> onMuteToggleRequested;
     std::function<void(bool)> onFullscreenToggled;
-    std::function<void()> onFirstFramePresented;
+    std::function<void(const std::string&)> onFirstFramePresented;
     std::function<void(const TouchInputSnapshot&)> onTouchStateChange;
     std::function<void(const std::string&)> onError;
     std::function<NativeStatsSnapshot()> getHudStats;
@@ -54,6 +54,9 @@ public:
 
     // Test shader compilation on a headless D3D11 device (used by smoke test)
     static bool testShaderCompilation(std::string& errorOut);
+
+    // End-to-end headless GPU NV12 render + staging pixel readback verification
+    static bool testNv12RenderReadback(std::string& detailOut);
 
     bool initDevice(const VideoStreamConfig& config, std::string& errorOut);
     bool start(const VideoStreamConfig& config, D3D11RendererCallbacks callbacks, std::string& errorOut);
@@ -167,7 +170,7 @@ private:
     bool createBackBufferRtv();
     void resizeSwapChain(uint32_t width, uint32_t height);
     void applyWindowStyle(bool fullscreen);
-    void renderFrame(int slotIdx);
+    void renderFrame(int slotIdx, bool isNewFrame);
     void renderHudOverlay(uint32_t viewportW, uint32_t viewportH);
     void presentThreadMain();
     void emitTouchState();
@@ -191,6 +194,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> nv12PS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> p010PS_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> videoCB_;
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> hudVS_;
@@ -210,6 +214,8 @@ private:
     std::atomic<bool> hasNewFrame_{false};
     int lastWrittenSlot_ = -1;
     int lastRenderedSlot_ = -1;
+    bool lastSubmitGpu_ = false;
+    bool lastSubmitSameDevice_ = true;
     int64_t pendingPresentedSeq_ = 0;
     int64_t lastRenderedSeq_ = 0;
 
@@ -246,6 +252,7 @@ private:
     std::atomic<bool> pendingVisibilityChange_{false};
     std::atomic<bool> pendingVisibilityValue_{true};
     std::atomic<bool> pendingFocus_{false};
+    std::atomic<bool> needsRedraw_{false};
 
     // Timing metrics (protected by statsMutex_)
     mutable std::mutex statsMutex_;

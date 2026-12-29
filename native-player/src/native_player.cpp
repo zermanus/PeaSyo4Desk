@@ -48,8 +48,13 @@ bool NativePlayer::start(const PlayerConfig& config, NativePlayerCallbacks callb
     renderCbs.onFullscreenToggled = [this](bool fs) {
         emitEvent({ "fullscreen_toggled", fs, "" });
     };
-    renderCbs.onFirstFramePresented = [this]() {
-        emitEvent({ "first_frame", true, "" });
+    renderCbs.onFirstFramePresented = [this](const std::string& diag) {
+        emitEvent({
+            "first_frame",
+            true,
+            std::string("hw=") + (videoDecoder_.isHardwareAccelerated() ? "1" : "0") +
+                " async=" + (videoDecoder_.isAsyncMft() ? "1" : "0") + " " + diag
+        });
     };
     renderCbs.onTouchStateChange = [this](const TouchInputSnapshot& snap) {
         {

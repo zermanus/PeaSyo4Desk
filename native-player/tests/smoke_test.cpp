@@ -42,6 +42,11 @@ int main() {
     bool shadersOk = D3D11Renderer::testShaderCompilation(shaderErr);
     report("HLSL Shaders Compile (NV12/P010/HUD)", shadersOk, shaderErr);
 
+    // 2b. End-to-end GPU NV12 render + staging pixel readback
+    std::string renderDetail;
+    bool renderOk = D3D11Renderer::testNv12RenderReadback(renderDetail);
+    report("D3D11 NV12 GPU Render & Pixel Readback", renderOk, renderDetail);
+
     // 3. Media Foundation video decoder probe + H.264 init
     auto vidCaps = MfVideoDecoder::probeCapabilities();
     report(

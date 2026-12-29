@@ -358,6 +358,7 @@ bool MfVideoDecoder::init(
     displayW_ = config.width;
     displayH_ = config.height;
     frameDuration100ns_ = 10000000LL / std::max<uint32_t>(1, config.fps);
+    reportedGpuSubmitFailure_ = false;
 
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     if (FAILED(hr)) {
@@ -431,6 +432,7 @@ void MfVideoDecoder::shutdown() {
     sampleQueue_.clear();
     cachedConfig_.clear();
     awaitingKeyFrame_ = true;
+    reportedGpuSubmitFailure_ = false;
 }
 
 void MfVideoDecoder::flushDecoder() {
@@ -553,7 +555,7 @@ void MfVideoDecoder::handleOutputSample(IMFSample* sample, int64_t pushedAtQpc, 
             uint32_t texH = desc.Height;
             uint32_t dispW = std::min(displayW_, texW);
             uint32_t dispH = std::min(displayH_, texH);
-            renderer_->submitDecodedGpuFrame(
+            bool submitted = renderer_->submitDecodedGpuFrame(
                 srcTex.Get(),
                 subIdx,
                 texW,
@@ -567,6 +569,16 @@ void MfVideoDecoder::handleOutputSample(IMFSample* sample, int64_t pushedAtQpc, 
                 decodeStartQpc,
                 decodeDoneQpc
             );
+            if (!submitted && !reportedGpuSubmitFailure_) {
+                reportedGpuSubmitFailure_ = true;
+                if (onError_) {
+                    onError_(
+                        "submitDecodedGpuFrame failed (fmt=" + std::to_string(desc.Format) +
+                        ", size=" + std::to_string(texW) + "x" + std::to_string(texH) +
+                        ", sub=" + std::to_string(subIdx) + ")"
+                    );
+                }
+            }
             return;
         }
     }

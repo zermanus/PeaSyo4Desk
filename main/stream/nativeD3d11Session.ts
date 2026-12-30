@@ -18,6 +18,9 @@ import {
 
 const PEASYO_PS5_TARGET_FLOOR = 1000000;
 const NET_STATS_POLL_INTERVAL_MS = 500;
+const NATIVE_STATS_LOG_INTERVAL_TICKS = 10;
+const WIRE_RTT_STALE_MS = 10000;
+const MAX_PENDING_TAKION_SEQS = 32;
 const RUMBLE_INTENSITY_GAINS: Record<number, number> = {
   1: 0.35,
   2: 0.6,
@@ -70,6 +73,12 @@ let rumbleEnabled = true;
 let rumbleIntensityGain = 1.0;
 let netStatsTimer: ReturnType<typeof setInterval> | null = null;
 let fallbackGamepadDriver: ReturnType<typeof createNodeGamepadDriver> | null = null;
+let nativeXInputActive = false;
+let sessionGamepadButtonMapping: unknown = undefined;
+let netStatsTickCount = 0;
+const pendingTakionSeqSentAtMs = new Map<string, number>();
+let wireRttEmaMs = 0;
+let lastWireRttSampleAtMs = 0;
 let lastRumbleSentAtMs = 0;
 let microphoneConnected = false;
 let microphoneMuted = true;
@@ -202,6 +211,90 @@ const restoreNativeWindow = () => {
   binding.focusWindow(nativeHandle);
 };
 
+const roundMetric = (value: unknown, digits = 2) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Number(num.toFixed(digits));
+};
+
+const observePeasyoLogForWireRtt = (message: string) => {
+  if (!message) return;
+  if (message.startsWith("Pushed seq num ")) {
+    const end = message.indexOf(" ", 15);
+    const seq = end > 15 ? message.slice(15, end) : message.slice(15).trim();
+    if (!seq) return;
+    pendingTakionSeqSentAtMs.set(seq, performance.now());
+    if (pendingTakionSeqSentAtMs.size > MAX_PENDING_TAKION_SEQS) {
+      const oldestKey = pendingTakionSeqSentAtMs.keys().next().value;
+      if (oldestKey !== undefined) {
+        pendingTakionSeqSentAtMs.delete(oldestKey);
+      }
+    }
+    return;
+  }
+  if (message.startsWith("Acked seq num ")) {
+    const end = message.indexOf(" ", 14);
+    const seq = end > 14 ? message.slice(14, end) : message.slice(14).trim();
+    if (!seq) return;
+    const sentAt = pendingTakionSeqSentAtMs.get(seq);
+    if (sentAt === undefined) return;
+    pendingTakionSeqSentAtMs.delete(seq);
+    const now = performance.now();
+    const dt = now - sentAt;
+    if (dt >= 0.1 && dt < 2000) {
+      wireRttEmaMs = wireRttEmaMs > 0 ? wireRttEmaMs * 0.7 + dt * 0.3 : dt;
+      lastWireRttSampleAtMs = now;
+    }
+    return;
+  }
+  if (message.startsWith("Senkusha determined average RTT = ")) {
+    const val = Number.parseFloat(message.slice(34));
+    if (Number.isFinite(val) && val > 0) {
+      wireRttEmaMs = val;
+      lastWireRttSampleAtMs = performance.now();
+    }
+  }
+};
+
+const resolveEffectiveRttMs = (ps5QualityRttMs: number): number => {
+  if (wireRttEmaMs > 0 && performance.now() - lastWireRttSampleAtMs < WIRE_RTT_STALE_MS) {
+    return wireRttEmaMs;
+  }
+  return ps5QualityRttMs;
+};
+
+const logNativeStatsSnapshot = (
+  label: string,
+  nativeStats: any,
+  effectiveRttMs: number,
+  ps5QualityRttMs: number,
+  bitrateMbps: number,
+  packetLossRatio: number
+) => {
+  if (!nativeStats) return;
+  log(label, {
+    fps: roundMetric(nativeStats.fps, 1),
+    decMs: roundMetric(nativeStats.decodeAvgMs, 2),
+    renMs: roundMetric(nativeStats.renderAvgMs, 2),
+    cliMs: roundMetric(nativeStats.clientTotalAvgMs, 2),
+    qMs: roundMetric(nativeStats.queueAvgMs, 2),
+    audBufMs: roundMetric(nativeStats.audioBufferedMs, 1),
+    audUnderruns: Number(nativeStats.audioUnderruns) || 0,
+    audTrims: Number(nativeStats.audioTrims) || 0,
+    decoded: Number(nativeStats.decodedFrames) || 0,
+    presented: Number(nativeStats.presentedFrames) || 0,
+    dropped: Number(nativeStats.droppedFrames) || 0,
+    lost: Number(nativeStats.framesLost) || 0,
+    rttMs: roundMetric(effectiveRttMs, 2),
+    ps5QualityRttMs: roundMetric(ps5QualityRttMs, 2),
+    bitrateMbps: roundMetric(bitrateMbps, 2),
+    lossPct: roundMetric(packetLossRatio * 100, 2),
+    hw: !!nativeStats.hwDecodeActive,
+    vrr: !!nativeStats.tearingActive,
+    xinput: !!nativeStats.xinputConnected,
+  });
+};
+
 const triggerDirectRumble = (low: number, high: number, durationMs: number) => {
   if (!rumbleEnabled) return;
   const now = Date.now();
@@ -215,7 +308,7 @@ const triggerDirectRumble = (low: number, high: number, durationMs: number) => {
   if (binding && nativeHandle) {
     binding.setRumble(nativeHandle, low, high, clampedDuration);
   }
-  if (fallbackGamepadDriver) {
+  if (fallbackGamepadDriver && !nativeXInputActive) {
     fallbackGamepadDriver.rumble({ low, high, durationMs: clampedDuration });
   }
 };
@@ -282,11 +375,13 @@ const pushNativeControllerState = (state: NativeControllerStateEvent) => {
 
 const pushFallbackNodeControllerState = (state: NodeControllerStateSnapshot) => {
   if (!streamSession || !streamSessionStarted) return;
+  if (nativeXInputActive) return;
   // Ignore fallback SDL controller when native XInput controller is active
   const binding = getNativePlayerBinding();
   if (binding && nativeHandle) {
     const stats = binding.getStats(nativeHandle);
     if (stats?.xinputConnected) {
+      nativeXInputActive = true;
       return;
     }
   }
@@ -312,6 +407,30 @@ const stopFallbackGamepadDriver = () => {
   }
 };
 
+const startFallbackGamepadDriverIfNeeded = () => {
+  if (fallbackGamepadDriver || isShuttingDown) return;
+  fallbackGamepadDriver = createNodeGamepadDriver({
+    onStateChange: pushFallbackNodeControllerState,
+    onError: (err) => log("fallback sdl error", err?.message || String(err)),
+    onLog: (msg) => log(msg),
+    buttonMapping: sessionGamepadButtonMapping,
+  });
+  fallbackGamepadDriver.start();
+};
+
+const syncFallbackGamepadDriver = (xinputConnected: boolean) => {
+  nativeXInputActive = xinputConnected;
+  if (xinputConnected) {
+    if (fallbackGamepadDriver) {
+      stopFallbackGamepadDriver();
+      log("native XInput active; stopped fallback node-sdl gamepad driver");
+    }
+  } else if (!fallbackGamepadDriver && !isShuttingDown) {
+    startFallbackGamepadDriverIfNeeded();
+    log("native XInput not detected; started fallback node-sdl gamepad driver");
+  }
+};
+
 const clearNetStatsTimer = () => {
   if (netStatsTimer) {
     clearInterval(netStatsTimer);
@@ -321,18 +440,37 @@ const clearNetStatsTimer = () => {
 
 const startNetStatsTimer = () => {
   clearNetStatsTimer();
+  netStatsTickCount = 0;
   netStatsTimer = setInterval(() => {
     if (!streamSession || !nativeHandle) return;
     const binding = getNativePlayerBinding();
     if (!binding) return;
     try {
-      const stats = streamSession.getPerformanceStats?.();
-      if (stats) {
-        binding.updateNetStats(nativeHandle, {
-          rttMs: Number(stats.rtt) || 0,
-          packetLossRatio: Number(stats.packetLoss) || 0,
-          measuredBitrateMbps: Number(stats.measuredBitrate) || 0,
-        });
+      const nativeStats = binding.getStats(nativeHandle);
+      syncFallbackGamepadDriver(!!nativeStats?.xinputConnected);
+
+      const stats = streamSession.getPerformanceStats?.() || {};
+      const ps5QualityRttMs = Number(stats.rtt) || 0;
+      const effectiveRttMs = resolveEffectiveRttMs(ps5QualityRttMs);
+      const packetLossRatio = Number(stats.packetLoss) || 0;
+      const measuredBitrateMbps = Number(stats.measuredBitrate) || 0;
+
+      binding.updateNetStats(nativeHandle, {
+        rttMs: effectiveRttMs,
+        packetLossRatio,
+        measuredBitrateMbps,
+      });
+
+      netStatsTickCount += 1;
+      if (netStatsTickCount % NATIVE_STATS_LOG_INTERVAL_TICKS === 0 && nativeStats) {
+        logNativeStatsSnapshot(
+          "native stats",
+          nativeStats,
+          effectiveRttMs,
+          ps5QualityRttMs,
+          measuredBitrateMbps,
+          packetLossRatio
+        );
       }
     } catch {
       // ignore transient stats error
@@ -354,6 +492,26 @@ const cleanupSession = () => {
   if (nativeHandle) {
     const binding = getNativePlayerBinding();
     const h = nativeHandle;
+    if (binding && verboseLogger) {
+      try {
+        const finalStats = binding.getStats(h);
+        const ps5Stats = streamSession?.getPerformanceStats?.() || {};
+        const ps5QualityRttMs = Number(ps5Stats.rtt) || 0;
+        const effectiveRttMs = resolveEffectiveRttMs(ps5QualityRttMs);
+        const bitrateMbps = Number(ps5Stats.measuredBitrate) || finalStats?.bitrateMbps || 0;
+        const packetLossRatio = Number(ps5Stats.packetLoss) || finalStats?.packetLossRatio || 0;
+        logNativeStatsSnapshot(
+          "native stats (final)",
+          finalStats,
+          effectiveRttMs,
+          ps5QualityRttMs,
+          bitrateMbps,
+          packetLossRatio
+        );
+      } catch {
+        // ignore final stats error
+      }
+    }
     nativeHandle = null;
     if (binding) {
       try {
@@ -390,6 +548,12 @@ const cleanupSession = () => {
     streamSession = null;
   }
 
+  nativeXInputActive = false;
+  sessionGamepadButtonMapping = undefined;
+  netStatsTickCount = 0;
+  pendingTakionSeqSentAtMs.clear();
+  wireRttEmaMs = 0;
+  lastWireRttSampleAtMs = 0;
   streamSessionStarted = false;
   nativeVideoConfig = null;
   verboseLogger?.close();
@@ -595,14 +759,10 @@ const startSession = async (args: NativeStreamSessionArgs) => {
       throw new Error("Failed to start Native D3D11 player.");
     }
 
-    // Start fallback SDL gamepad driver for DualSense / non-XInput controllers
-    fallbackGamepadDriver = createNodeGamepadDriver({
-      onStateChange: pushFallbackNodeControllerState,
-      onError: (err) => log("fallback sdl error", err?.message || String(err)),
-      onLog: (msg) => log(msg),
-      buttonMapping: settings.native_gamepad_maping,
-    });
-    fallbackGamepadDriver.start();
+    // Only run fallback SDL gamepad driver when native XInput does not detect a controller
+    sessionGamepadButtonMapping = settings.native_gamepad_maping;
+    await wait(15);
+    syncFallbackGamepadDriver(!!binding.getStats(nativeHandle)?.xinputConnected);
 
     const sessionOptions: any = {
       host,
@@ -675,7 +835,9 @@ const startSession = async (args: NativeStreamSessionArgs) => {
       onLog: (event: any) => {
         const message =
           event && typeof event === "object" && "message" in event ? event.message : event;
-        verboseLogger?.write("peasyo-lib", String(message || ""));
+        const text = String(message || "");
+        observePeasyoLogForWireRtt(text);
+        verboseLogger?.write("peasyo-lib", text);
       },
       onVideoSample: (sample: any) => {
         if (!nativeHandle || !sample?.data) return;
@@ -859,6 +1021,7 @@ const focusWindow = () => {
 const getPerformanceStats = () => {
   const binding = getNativePlayerBinding();
   const nativeStats = binding && nativeHandle ? binding.getStats(nativeHandle) : null;
+  let ps5QualityRttMs = 0;
   let rttMs = nativeStats?.rttMs || 0;
   let measuredBitrateMbps = nativeStats?.bitrateMbps || 0;
   let packetLossRatio = nativeStats?.packetLossRatio || 0;
@@ -866,12 +1029,15 @@ const getPerformanceStats = () => {
   if (streamSession && typeof streamSession.getPerformanceStats === "function") {
     try {
       const s = streamSession.getPerformanceStats() || {};
-      rttMs = Number(s.rtt) || rttMs;
+      ps5QualityRttMs = Number(s.rtt) || 0;
+      rttMs = resolveEffectiveRttMs(ps5QualityRttMs) || rttMs;
       measuredBitrateMbps = Number(s.measuredBitrate) || measuredBitrateMbps;
       packetLossRatio = Number(s.packetLoss) || packetLossRatio;
     } catch {
       // ignore
     }
+  } else {
+    rttMs = resolveEffectiveRttMs(rttMs);
   }
 
   const decodeMs = nativeStats?.decodeAvgMs || 0;

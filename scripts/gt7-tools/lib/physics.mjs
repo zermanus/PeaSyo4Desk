@@ -74,7 +74,7 @@ export function analyzeTrackKinematics(profile) {
       const ds = p.s - pts[i - 1].s;
       if (ds > 0.1) {
         const dec = (pts[i - 1].vRef ** 2 - p.vRef ** 2) / (2 * ds);
-        if (dec > 1 && dec < 30) brkGs.push(dec / 9.81);
+        if (dec > 1 && dec < 48) brkGs.push(dec / 9.81);
       }
     }
   }

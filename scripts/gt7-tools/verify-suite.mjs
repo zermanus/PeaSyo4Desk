@@ -93,20 +93,27 @@ for (const entry of allProfiles) {
   const { profile } = loadProfile(entry.path);
   const ctrl = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
   const lf = ctrl.getLooseSurfaceFactor();
+  const fa = ctrl.getFormulaAeroFactor();
   if (profile.name.toLowerCase().includes("s5")) {
     hasS5 = true;
     assert(lf >= 0.9, `S-5 dirt detected: looseSurfaceFactor=${lf.toFixed(3)} >= 0.90`);
+    assert(fa === 0, `S-5 formulaAeroFactor=${fa} === 0`);
     assert(ctrl.getSanitizedSteerStats().modifiedPoints === 0, `S-5 sanitizer preserves rally catches (modifiedPoints=0)`);
     assert(ctrl.getProactiveCeilingZoneCount() === 0, `S-5 proactiveCeilingZones=0`);
+  } else if (profile.name.toLowerCase().includes("s7")) {
+    tarmacChecked += 1;
+    assert(lf === 0, `${profile.name} tarmac/wet strict zero: looseSurfaceFactor=${lf}`);
+    assert(fa >= 0.9, `${profile.name} formula aero detected: formulaAeroFactor=${fa.toFixed(3)} >= 0.90`);
   } else {
     tarmacChecked += 1;
     assert(lf === 0, `${profile.name} tarmac/wet strict zero: looseSurfaceFactor=${lf}`);
+    assert(fa === 0, `${profile.name} non-formula strict zero: formulaAeroFactor=${fa}`);
   }
 }
 assert(tarmacChecked > 0, `Checked ${tarmacChecked} tarmac/wet profiles`);
 
 console.log("\n=== 2. INVERT STEERING SYMMETRY ===");
-for (const q of ["s4", "s5", "s6"]) {
+for (const q of ["s4", "s5", "s6", "s7"]) {
   if (!findProfilePath(q)) continue;
   const { profile } = loadProfile(q);
   const sTest = q === "s5" ? 260 : 1200;
@@ -161,6 +168,20 @@ if (findProfilePath("ia10")) {
   const { profile } = loadProfile("ia10");
   const c = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
   assert(c.getSanitizedSteerStats().modifiedPoints > 0, `IA-10 countersteer dip sanitized (${c.getSanitizedSteerStats().modifiedPoints} pts)`);
+}
+if (findProfilePath("s7")) {
+  const { profile } = loadProfile("s7");
+  const c = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  const fa = c.getFormulaAeroFactor();
+  const maxBrk = c.getMaxBrakeDecelMps2();
+  let maxProLat = 0;
+  for (let i = 0; i < c.proactiveLatOffsetM.length; i += 1) {
+    const a = Math.abs(c.proactiveLatOffsetM[i]);
+    if (a > maxProLat) maxProLat = a;
+  }
+  assert(fa >= 0.9, `S-7 formulaAeroFactor=${fa.toFixed(3)} >= 0.90`);
+  assert(maxBrk >= 25.0, `S-7 maxBrakeDecelMps2=${maxBrk.toFixed(2)} >= 25.0`);
+  assert(maxProLat === 0, `S-7 zero inside sausage curb dive (max|proLat|=${maxProLat.toFixed(3)})`);
 }
 
 console.log("\n=== 4. BOG-RECOVERY AUTO-DOWNSHIFT UNIT TEST ===");
@@ -377,7 +398,7 @@ if (hasS5) {
 }
 
 console.log("\n=== 7. TARMAC / WET CLOSED-LOOP REGRESSION SUITE ===");
-for (const q of ["s6", "s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
+for (const q of ["s7", "s6", "s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
   if (!findProfilePath(q)) {
     console.log(`  [SKIP] Profile ${q} not found`);
     continue;
@@ -385,9 +406,10 @@ for (const q of ["s6", "s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
   const { profile } = loadProfile(q);
   const c = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
   const r = runTarmacSim(profile, c, { gripScale: q === "ia7" ? 0.85 : 1.0 });
+  const goldOk = q !== "s7" || (r.lapSec !== null && r.lapSec <= 66.2);
   assert(
-    r.ok,
-    `${profile.name} closed-loop: ${r.ok ? "PASS" : "FAIL"} lap=${r.lapSec?.toFixed(2) ?? "---"}s maxEy=${r.maxAbsEy.toFixed(2)}m rms=${r.rmsEy.toFixed(2)}m ${r.failReason || ""}`
+    r.ok && goldOk,
+    `${profile.name} closed-loop: ${r.ok && goldOk ? "PASS" : "FAIL"} lap=${r.lapSec?.toFixed(2) ?? "---"}s maxEy=${r.maxAbsEy.toFixed(2)}m rms=${r.rmsEy.toFixed(2)}m ${r.failReason || ""}`
   );
 }
 
@@ -479,6 +501,157 @@ if (findProfilePath("s6") && s6LogPath && fs.existsSync(s6LogPath)) {
   );
 } else {
   console.log("  [SKIP] S-6 profile or gt7-20261229-221849.log not present");
+}
+
+console.log("\n=== 7c. S-7 FORMULA BRAKING, CURB-AVOIDANCE & OVERSTEER REPLAY CHECK ===");
+const s7LogPath = findLogPath("gt7-20261230-214504");
+if (findProfilePath("s7") && s7LogPath && fs.existsSync(s7LogPath)) {
+  const { profile: s7Prof } = loadProfile("s7");
+  const lines = fs.readFileSync(s7LogPath, "utf8").split(/\r?\n/);
+  const s7Idx = lines.findIndex((l) => l.includes('Saved compiled GT7 TrackProfile {"id":"license-s7'));
+  let s7AttNum = 0;
+  const s7Atts = [[], [], []];
+  for (let i = Math.max(0, s7Idx); i < lines.length; i += 1) {
+    if (lines[i].includes("Attempt timer started")) {
+      s7AttNum += 1;
+      if (s7AttNum > 3) break;
+    } else if (s7AttNum >= 1 && s7AttNum <= 3 && lines[i].includes("[drive]")) {
+      s7Atts[s7AttNum - 1].push(JSON.parse(lines[i].slice(lines[i].indexOf("{"))));
+    }
+  }
+  const cS7 = new Gt7HybridController(s7Prof, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  let tMs = 0;
+  let minT2R2 = Infinity;
+  let maxT2L2 = -Infinity;
+  let nT2 = 0;
+  let maxApexR2 = -Infinity;
+  let nApex = 0;
+  let minOutR2 = Infinity;
+  let sawOutW = false;
+  let nOut = 0;
+  for (const p of s7Atts[0]) {
+    tMs += 100;
+    const sp = trajectory.sampleAtS(s7Prof, p.s);
+    // In Turn 2 (s=314..360m), old proLat === 0 so logged d.ey === rawEy.
+    const rawEy = p.ey;
+    const v = p.v / 3.6;
+    const psi = Math.atan2(sp.tx, sp.tz) + (p.ep * Math.PI) / 180;
+    const f = makeDummyFrame(s7Prof, p.s, {
+      receivedAtMs: tMs,
+      posX: sp.x + rawEy * sp.tz,
+      posY: sp.y,
+      posZ: sp.z - rawEy * sp.tx,
+      velX: v * Math.sin(psi),
+      velZ: v * Math.cos(psi),
+      angVelY: p.yaw,
+      speedMps: v,
+      planarSpeedMps: v,
+      headingRad: psi,
+      bodySlipRad: ((p.slipDeg ?? 0) * Math.PI) / 180,
+      wheelRotation: p.wRot,
+      steeringAngularVelocity: p.wRate || 0,
+      rpm: p.rpm,
+      currentGear: p.g,
+      throttle: p.tRaw / 255,
+      brake: p.bRaw / 255,
+      throttleRaw: p.tRaw,
+      brakeRaw: p.bRaw,
+      wheelSlipRear: p.slipR,
+    });
+    const r = cS7.step(f);
+    if (p.s >= 314 && p.s <= 360) {
+      nT2 += 1;
+      if (r.output.r2State < minT2R2) minT2R2 = r.output.r2State;
+      if (r.output.l2State > maxT2L2) maxT2L2 = r.output.l2State;
+    }
+    if (p.s >= 767 && p.s <= 780) {
+      nApex += 1;
+      if (r.output.r2State > maxApexR2) maxApexR2 = r.output.r2State;
+    }
+    if (p.s >= 801 && p.s <= 806) {
+      nOut += 1;
+      if (r.output.r2State < minOutR2) minOutR2 = r.output.r2State;
+      if (r.debug.guardFlags.includes("W")) sawOutW = true;
+    }
+  }
+  assert(
+    nT2 > 0 && minT2R2 === 255 && maxT2L2 === 0,
+    `S-7 Att#1 Turn 2 straight (s=314..360m) stays full throttle: minR2=${minT2R2}, maxL2=${maxT2L2} (n=${nT2})`
+  );
+  assert(
+    nApex > 0 && maxApexR2 < 215,
+    `S-7 Att#1 Turn 3 apex partial throttle (s=767..780m): maxR2=${maxApexR2} < 215 (n=${nApex})`
+  );
+  assert(
+    nOut > 0 && minOutR2 < 200 && sawOutW,
+    `S-7 Att#1 Turn 3 outward recovery (s=801..806m): minR2=${minOutR2} < 200, guardW=${sawOutW} (n=${nOut})`
+  );
+
+  // Synthetic inside-curb unwind check at Turn 3 (s=735..760m, rawEy=-0.85m, ep=-1.0 deg)
+  const cUnw = new Gt7HybridController(s7Prof, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  let maxUnwSt = -Infinity;
+  let nUnw7 = 0;
+  for (let s = 735; s <= 760; s += 5) {
+    const sp = trajectory.sampleAtS(s7Prof, s);
+    const v = sp.vRef;
+    const psi = Math.atan2(sp.tx, sp.tz) + (-1.0 * Math.PI) / 180;
+    const f = makeDummyFrame(s7Prof, s, {
+      receivedAtMs: 1000 + nUnw7 * 100,
+      posX: sp.x + -0.85 * sp.tz,
+      posY: sp.y,
+      posZ: sp.z - -0.85 * sp.tx,
+      velX: v * Math.sin(psi),
+      velZ: v * Math.cos(psi),
+      angVelY: sp.yawRateRef,
+      speedMps: v,
+      planarSpeedMps: v,
+      headingRad: psi,
+      bodySlipRad: (-1.2 * Math.PI) / 180,
+      wheelRotation: -0.90,
+      steeringAngularVelocity: 0,
+      throttle: 0.5,
+      brake: 0,
+    });
+    const r = cUnw.step(f);
+    nUnw7 += 1;
+    if (r.debug.steerCmd > maxUnwSt) maxUnwSt = r.debug.steerCmd;
+  }
+  assert(
+    nUnw7 > 0 && maxUnwSt < 0.50,
+    `S-7 Turn 3 inside-curb unwind (s=735..760m, rawEy=-0.85m): maxSteerCmd=${maxUnwSt.toFixed(2)} < 0.50 (n=${nUnw7})`
+  );
+
+  // Att#2 curb bounce frame s=777.8m (yaw=-1.19, slipDeg=0.1, wRot=-1.13, v=153): no false opposite-lock O snap
+  const spBounce = trajectory.sampleAtS(s7Prof, 777.8);
+  const vBounce = 153 / 3.6;
+  const psiBounce = Math.atan2(spBounce.tx, spBounce.tz) + (1.8 * Math.PI) / 180;
+  const cB = new Gt7HybridController(s7Prof, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  const rBounce = cB.step(
+    makeDummyFrame(s7Prof, 777.8, {
+      receivedAtMs: 1000,
+      posX: spBounce.x + -0.04 * spBounce.tz,
+      posY: spBounce.y,
+      posZ: spBounce.z - -0.04 * spBounce.tx,
+      velX: vBounce * Math.sin(psiBounce),
+      velZ: vBounce * Math.cos(psiBounce),
+      angVelY: -1.19,
+      speedMps: vBounce,
+      planarSpeedMps: vBounce,
+      headingRad: psiBounce,
+      bodySlipRad: (0.1 * Math.PI) / 180,
+      wheelRotation: -1.13,
+      steeringAngularVelocity: 0,
+      throttle: 0.6,
+      brake: 0,
+      currentGear: 3,
+    })
+  );
+  assert(
+    !rBounce.debug.guardFlags.includes("O") && rBounce.debug.targetWheelRad < -0.8,
+    `S-7 Att#2 curb bounce (s=777.8m) zero false O snap: grd="${rBounce.debug.guardFlags}", wTgt=${rBounce.debug.targetWheelRad.toFixed(2)} < -0.80`
+  );
+} else {
+  console.log("  [SKIP] S-7 profile or gt7-20261230-214504.log not present");
 }
 
 console.log(`\n=== SUMMARY: ${failures === 0 ? "ALL CHECKS PASSED" : `${failures} FAILURE(S)`} ===`);

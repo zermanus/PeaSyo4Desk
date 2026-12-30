@@ -31,6 +31,7 @@ export const GT7_BUTTONS = {
 export interface ControllerStepDebug {
   s: number;
   lateralErrorM: number;
+  rawLateralErrorM?: number;
   headingErrorRad: number;
   curvature: number;
   vRefMps: number;
@@ -166,6 +167,9 @@ export class Gt7HybridController {
   private readonly proactiveSpeedScale: Float64Array;
   private readonly proactiveCeilingZoneCount: number;
   private readonly looseSurfaceFactor: number;
+  private readonly formulaAeroFactor: number;
+  private readonly demoP72DecelMps2: number;
+  private readonly demoMaxWheelByBin: Float64Array;
   private readonly demoBetaRef: Float64Array;
   private readonly roadVerticalAccel: Float64Array;
 
@@ -196,7 +200,7 @@ export class Gt7HybridController {
         (a.brakeRef > 0.2 || b.brakeRef > 0.2)
       ) {
         const dec = (a.vRef * a.vRef - b.vRef * b.vRef) / (2 * ds);
-        if (dec > 1.0 && dec < 30.0) {
+        if (dec > 1.0 && dec < 48.0) {
           demoDecels.push(dec);
         }
       }
@@ -206,11 +210,14 @@ export class Gt7HybridController {
       demoDecels.sort((x, y) => x - y);
       p90Decel = demoDecels[Math.floor(demoDecels.length * 0.72)];
     }
-    this.maxBrakeDecelMps2 = clamp(
-      Math.max(MAX_BRAKE_DECEL_MPS2, p90Decel * 0.93),
-      MAX_BRAKE_DECEL_MPS2,
-      15.2
-    );
+    this.demoP72DecelMps2 = p90Decel;
+    const wBins = new Float64Array(10);
+    for (const pt of profile.points) {
+      const bi = clamp(Math.floor(pt.vRef / 10), 0, 9);
+      const aw = Math.abs(pt.steerRef);
+      if (aw > wBins[bi]) wBins[bi] = Math.min(3.2, aw);
+    }
+    this.demoMaxWheelByBin = wBins;
     let minGear = Infinity;
     let maxGear = -Infinity;
     for (const pt of profile.points) {
@@ -477,7 +484,14 @@ export class Gt7HybridController {
         }
 
         // Continuous (C0) asymmetric DualSense turn-in lead (0.12s, gain 0.45)
-        // active only when deepening into a corner.
+        // active only when deepening into a corner. Disabled on high-downforce
+        // Formula cars where extra lead fires 14m early at 240 km/h.
+        const fBrkPre = clamp((this.demoP72DecelMps2 - 22.0) / 8.0, 0, 1);
+        const fLatPre = clamp((p90LatGBeta - 3.1) / 0.5, 0, 1);
+        const fYawPre = clamp((2.3 - fittedKYaw) / 0.4, 0, 1);
+        const faPre =
+          this.looseSurfaceFactor < 0.1 ? fBrkPre * fLatPre * fYawPre : 0;
+        const turnInLeadGain = 0.45 * (1.0 - faPre);
         const led = new Float64Array(nPts);
         for (let i = 0; i < nPts; i += 1) {
           let w = sm[i];
@@ -496,7 +510,7 @@ export class Gt7HybridController {
             const ramp = clamp((Math.abs(wF) - 0.35) / 0.20, 0, 1);
             const signRamp = clamp((dir * w + 0.10) / 0.20, 0, 1);
             const growRamp = clamp((dir * wF - dir * w - 0.05) / 0.15, 0, 1);
-            w = w + 0.45 * ramp * signRamp * growRamp * (wF - w);
+            w = w + turnInLeadGain * ramp * signRamp * growRamp * (wF - w);
           }
           led[i] = w;
         }
@@ -514,6 +528,19 @@ export class Gt7HybridController {
     this.sanitizedSteerRef = sanitized;
     this.sanitizedSteerModifiedCount = modifiedCount;
     this.fittedYawSteerGain = fittedKYaw;
+    const fBrk = clamp((this.demoP72DecelMps2 - 22.0) / 8.0, 0, 1);
+    const fLat = clamp((p90LatGBeta - 3.1) / 0.5, 0, 1);
+    const fYaw = clamp((2.3 - fittedKYaw) / 0.4, 0, 1);
+    this.formulaAeroFactor =
+      this.looseSurfaceFactor < 0.1 ? fBrk * fLat * fYaw : 0;
+    this.maxBrakeDecelMps2 = clamp(
+      Math.max(
+        MAX_BRAKE_DECEL_MPS2,
+        this.demoP72DecelMps2 * (0.93 - 0.03 * this.formulaAeroFactor)
+      ),
+      MAX_BRAKE_DECEL_MPS2,
+      15.2 + 16.0 * this.formulaAeroFactor
+    );
 
     // Filter artificial Demo upshift ignition-cut throttle dips across upshifts.
     const sanThr = new Float64Array(nPts);
@@ -665,9 +692,10 @@ export class Gt7HybridController {
       }
       const rawZones: DefZone[] = [];
       let curZ: DefZone | null = null;
+      const dsCapScale = 1.0 + 0.45 * this.formulaAeroFactor;
       for (let i = 0; i < nPts; i += 1) {
         const p = pts[i];
-        const def = Math.abs(p.steerRef) - estDsCap(p.vRef);
+        const def = Math.abs(p.steerRef) - estDsCap(p.vRef) * dsCapScale;
         const dir = Math.sign(p.steerRef);
         if (
           p.vRef >= 38.0 &&
@@ -725,7 +753,13 @@ export class Gt7HybridController {
         0.5 - 0.5 * Math.cos(Math.PI * clamp(t, 0, 1));
 
       for (const z of zones) {
-        if (z.integral < 18.0 || z.maxDef < 0.42) continue;
+        if (
+          this.formulaAeroFactor > 0.5
+            ? z.integral < 10.0 || z.maxDef < 0.20
+            : z.integral < 18.0 || z.maxDef < 0.42
+        ) {
+          continue;
+        }
         zoneCount += 1;
         const s0 = pts[z.i0].s;
         const s1 = pts[z.i1].s;
@@ -738,7 +772,9 @@ export class Gt7HybridController {
           ? 0.75
           : 0.95;
         const latPeak =
-          z.dir * clamp(0.55 + (z.maxDef - 0.30) * 1.9, 0.55, maxLatCap);
+          this.formulaAeroFactor > 0.5
+            ? 0
+            : z.dir * clamp(0.55 + (z.maxDef - 0.30) * 1.9, 0.55, maxLatCap);
         const latStart =
           s0 -
           Math.min(125, Math.max(25, z.maxV * (isHighSpeedSweeper ? 1.15 : 0.35)));
@@ -754,9 +790,12 @@ export class Gt7HybridController {
           }
         }
 
-        const spdTrimPeak = isHighSpeedSweeper
-          ? clamp(0.022 + (z.maxDef - 0.30) * 0.03, 0.022, 0.030)
-          : clamp(0.004 + (z.maxDef - 0.30) * 0.02, 0.004, 0.012);
+        const spdTrimPeak =
+          this.formulaAeroFactor > 0.5
+            ? clamp(z.maxDef * 0.10, 0.01, 0.06)
+            : isHighSpeedSweeper
+            ? clamp(0.022 + (z.maxDef - 0.30) * 0.03, 0.022, 0.030)
+            : clamp(0.004 + (z.maxDef - 0.30) * 0.02, 0.004, 0.012);
         const spdStart = s0 - (isHighSpeedSweeper ? 45 : 25);
         const spdHoldStart = s0;
         const spdHoldEnd = s0 + (isHighSpeedSweeper ? 0.35 : 0.25) * len;
@@ -859,6 +898,10 @@ export class Gt7HybridController {
 
   getLooseSurfaceFactor(): number {
     return this.looseSurfaceFactor;
+  }
+
+  getFormulaAeroFactor(): number {
+    return this.formulaAeroFactor;
   }
 
   getMaxBrakeDecelMps2(): number {
@@ -1151,13 +1194,25 @@ export class Gt7HybridController {
       leadYawSameDir,
       p5YawSameDir
     );
+    const fa = this.formulaAeroFactor;
+    const yawOsMargin = 0.16 + 0.22 * fa;
+    const absSlipHint =
+      frame.bodySlipRad !== undefined && frame.bodySlipRad * frame.angVelY > 0
+        ? Math.abs(frame.bodySlipRad)
+        : 0;
+    const formulaSlipOk =
+      fa < 0.05 ||
+      frame.bodySlipRad === undefined ||
+      absSlipHint > 0.055 ||
+      Math.abs(frame.angVelY) > yawBaseline + 0.55;
     const isOversteering =
       frame.speedMps > 8.0 &&
       Math.abs(frame.angVelY) > 0.28 &&
       frame.angVelY * yawErr > 0 &&
-      Math.abs(frame.angVelY) > yawBaseline + 0.16;
+      formulaSlipOk &&
+      Math.abs(frame.angVelY) > yawBaseline + yawOsMargin;
     const oversteerExcess = isOversteering
-      ? Math.abs(frame.angVelY) - yawBaseline - 0.16
+      ? Math.abs(frame.angVelY) - yawBaseline - yawOsMargin
       : 0;
     const oversteerSign = isOversteering ? Math.sign(frame.angVelY) : 0;
     const yawOversteerTerm =
@@ -1301,7 +1356,15 @@ export class Gt7HybridController {
         : -this.prevCmdHistory[2];
 
       // Compute tarmac Smith Predictor state only when tarmac blend is active.
-      const wModelMaxTarmac = estimateDualSenseMaxWheelRad(frame.speedMps);
+      const baseWMax = estimateDualSenseMaxWheelRad(frame.speedMps);
+      const binW =
+        this.demoMaxWheelByBin[clamp(Math.floor(frame.speedMps / 10), 0, 9)];
+      const formulaWMax = Math.max(
+        baseWMax * (1.0 + 0.55 * clamp((frame.speedMps - 22.0) / 18.0, 0, 1)),
+        binW * 1.02
+      );
+      const wModelMaxTarmac =
+        fa > 0.01 ? baseWMax + (formulaWMax - baseWMax) * fa : baseWMax;
       const wModelInputTarmac =
         wModelMaxTarmac *
         Math.sign(prevAppliedU) *
@@ -1329,7 +1392,8 @@ export class Gt7HybridController {
       if (lf < 0.99) {
         // Full Smith Predictor below 194 km/h (54 m/s: covers low/mid chicanes plus
         // high-speed S-bends like Tokyo S-4 s=5505..5665m), blending to legacy by 223 km/h.
-        const smithWeight = clamp((62.0 - frame.speedMps) / 8.0, 0, 1);
+        // Extend cutoff on high-downforce Formula cars so 215-240 km/h sweepers stay damped.
+        const smithWeight = clamp((62.0 + 38.0 * fa - frame.speedMps) / 8.0, 0, 1);
 
         const wRateLeadScale = clamp((60.0 - frame.speedMps) / 14.0, 0, 1);
         const wRateLead =
@@ -1392,7 +1456,11 @@ export class Gt7HybridController {
           0.85,
           1.30
         );
-        const rawBaseWheelCorr = 1.40 * baseCorrection;
+        const formulaSpeedDamp =
+          fa > 0.01
+            ? 1.0 - 0.35 * fa * clamp((frame.speedMps - 28.0) / 22.0, 0, 1)
+            : 1.0;
+        const rawBaseWheelCorr = 1.40 * formulaSpeedDamp * baseCorrection;
         const isUnwindingLead = rawBaseWheelCorr * guardedLeadSteer < 0;
         const unwindAuthority =
           0.35 +
@@ -1414,7 +1482,8 @@ export class Gt7HybridController {
         // directly with zero reversal lag and zero algebraic 60Hz chatter.
         const wSmithDesired = targetWheelTarmac - wSlowResidual;
         const uSmith =
-          (wSmithDesired + 0.35 * correction) / Math.max(0.55, wModelMaxTarmac);
+          (wSmithDesired + 0.35 * formulaSpeedDamp * correction) /
+          Math.max(0.55, wModelMaxTarmac);
 
         uTarmac = uLegacy + (uSmith - uLegacy) * smithWeight;
       }
@@ -1527,8 +1596,19 @@ export class Gt7HybridController {
       );
       const vAhead = sample.vRef * sampleScale;
       const effectiveDist = Math.max(0, d - trim.brakeAdvanceM - brakeRampLagM);
+      const vMidBrk = 0.5 * (frame.speedMps + vAhead);
+      const effBrkDecel =
+        fa > 0.01
+          ? clamp(
+              18.0 +
+                (this.maxBrakeDecelMps2 - 18.0) *
+                  clamp((vMidBrk - 28.0) / 22.0, 0, 1),
+              15.2,
+              this.maxBrakeDecelMps2
+            )
+          : this.maxBrakeDecelMps2;
       const vMaxAllowed = Math.sqrt(
-        Math.max(0, vAhead * vAhead + 2 * this.maxBrakeDecelMps2 * effectiveDist)
+        Math.max(0, vAhead * vAhead + 2 * effBrkDecel * effectiveDist)
       );
       if (vMaxAllowed < vTarget) {
         vTarget = vMaxAllowed;
@@ -1560,8 +1640,25 @@ export class Gt7HybridController {
         pPedal.brakeRef
       );
       const demoPrior = sanThrPedal - sanBrkPedal;
-      const rawPedal =
-        (isLooseControl ? 0.50 : 0.48) * speedErr + 1.0 * demoPrior + deltaPedalMlp;
+      const latGNow =
+        (frame.speedMps * frame.speedMps * Math.abs(lookaheadCurv)) / 9.81;
+      const formulaMidCornerPartial =
+        fa > 0.01 &&
+        !isLooseControl &&
+        sanBrkPedal < 0.05 &&
+        sanThrPedal > 0.15 &&
+        sanThrPedal < 0.88 &&
+        latGNow > 2.2 &&
+        speedErr > 0;
+      const pedalKp = isLooseControl
+        ? 0.50
+        : formulaMidCornerPartial
+        ? 0.16
+        : 0.48;
+      let rawPedal = pedalKp * speedErr + 1.0 * demoPrior + deltaPedalMlp;
+      if (formulaMidCornerPartial) {
+        rawPedal = Math.min(rawPedal, sanThrPedal + 0.14);
+      }
 
       if (isLooseControl && sanBrkPedal < 0.05 && speedErr > -1.4) {
         // Keep 4WD nose-axis thrust alive during controlled gravel drifts instead
@@ -1748,7 +1845,7 @@ export class Gt7HybridController {
         if (
           frame.speedMps > 38.0 &&
           !isUltraHighSpeed &&
-          proLatM * turnSign > 0.25 &&
+          (proLatM * turnSign > 0.25 || fa > 0.5) &&
           !isCornerExitOpening &&
           steerSaturated &&
           wheelDeficitRad > 0.28 &&
@@ -1809,7 +1906,11 @@ export class Gt7HybridController {
               wallOutwardErrM > brakeErrMin &&
               velOutwardRateMps > 0.45
             ) {
-              const ceilBrake = clamp((ceilPredM - brakePredThresh) * 0.25, 0, 0.35);
+              const ceilBrake = clamp(
+                (ceilPredM - brakePredThresh) * (fa > 0.5 ? 0.35 : 0.25),
+                0,
+                fa > 0.5 ? 0.55 : 0.35
+              );
               throttleCmd = 0;
               brakeCmd = Math.max(brakeCmd, ceilBrake);
               saveBrakeActive = true;
@@ -1877,6 +1978,8 @@ export class Gt7HybridController {
 
       // Dry-friendly two-stage soft wheel-slip TCS: preserves dry corner-exit traction
       // at 0.07-0.09 slip while still cutting wet wheelspin (>0.13) decisively.
+      const formulaTcsTighten =
+        fa > 0.01 && Math.abs(lookaheadCurv) > 0.008 ? 0.025 * fa : 0;
       const hairpinTighten =
         Math.abs(lookaheadCurv) > 0.015 || isOversteering
           ? Math.min(
@@ -1889,8 +1992,11 @@ export class Gt7HybridController {
           ? clamp((0.006 - Math.abs(lookaheadCurv)) / 0.003, 0, 1) * 0.03
           : 0;
       const effTcsThresh = clamp(
-        this.config.tcsSlipThreshold - hairpinTighten + straightRelax,
-        0.075,
+        this.config.tcsSlipThreshold -
+          hairpinTighten -
+          formulaTcsTighten +
+          straightRelax,
+        fa > 0.01 ? 0.060 : 0.075,
         Math.min(0.125, this.config.tcsSlipThreshold + 0.03)
       );
       if (
@@ -2089,6 +2195,7 @@ export class Gt7HybridController {
       debug: {
         s: proj.s,
         lateralErrorM: effLateralError,
+        rawLateralErrorM: proj.lateralError,
         headingErrorRad: headingError,
         curvature: proj.curvature,
         vRefMps: proj.vRef,

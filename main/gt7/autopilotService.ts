@@ -131,6 +131,7 @@ export class Gt7AutopilotService {
     s: number;
     vMps: number;
     ey: number;
+    rawEy: number;
     epDeg: number;
     curv: number;
     brakeCmd: number;
@@ -1167,6 +1168,7 @@ export class Gt7AutopilotService {
         kYaw: Number(sanStats.fittedYawSteerGain.toFixed(2)),
         ceilZones: this.controller.getProactiveCeilingZoneCount(),
         looseSurf: Number(this.controller.getLooseSurfaceFactor().toFixed(2)),
+        formulaAero: Number(this.controller.getFormulaAeroFactor().toFixed(2)),
         speedKmh: Number((frame.speedMps * 3.6).toFixed(1)),
       });
     }
@@ -1189,6 +1191,7 @@ export class Gt7AutopilotService {
         s: debug.s,
         vMps: frame.speedMps,
         ey: debug.lateralErrorM,
+        rawEy: debug.rawLateralErrorM ?? debug.lateralErrorM,
         epDeg: this.lastHeadingErrorDeg,
         curv: debug.curvature,
         brakeCmd: debug.brakeCmd,
@@ -1619,6 +1622,37 @@ export class Gt7AutopilotService {
       }
     }
 
+    let insideCurbClip: { clipS: number; peakInsideRawEy: number } | null = null;
+    if (
+      isFailure &&
+      failIsOutsideWall &&
+      Math.abs(failCrashCurv) > 0.0025 &&
+      this.recentDriveTrace.length >= 6
+    ) {
+      const turnDir = Math.sign(failCrashCurv);
+      for (let k = this.recentDriveTrace.length - 1; k >= 0; k -= 1) {
+        const entry = this.recentDriveTrace[k];
+        const ds = crashProgressM - entry.s;
+        if (ds < 5) continue;
+        if (ds > 120) break;
+        const insideRawEy = entry.rawEy * turnDir;
+        if (insideRawEy > 0.85 && entry.curv * turnDir > 0.0035) {
+          if (!insideCurbClip || insideRawEy > insideCurbClip.peakInsideRawEy) {
+            insideCurbClip = {
+              clipS: Number(entry.s.toFixed(1)),
+              peakInsideRawEy: Number(insideRawEy.toFixed(2)),
+            };
+          }
+        }
+      }
+      if (insideCurbClip) {
+        // Outside washout was launched by clipping an inside apex curb:
+        // nudge OUTWARD away from the curb instead of spiraling deeper onto it.
+        failLateralNudgeM = -turnDir * 0.35;
+        failIsOutsideWall = false;
+      }
+    }
+
     if (lapTimeSec !== null) {
       this.lastLapTimeSec = Number(lapTimeSec.toFixed(3));
     }
@@ -1669,13 +1703,14 @@ export class Gt7AutopilotService {
     this.logger.info(
       "attempt",
       `Attempt #${summary.attempt}: ${summary.outcome}`,
-      failLateralNudgeM !== 0 || wallBounce !== null
+      failLateralNudgeM !== 0 || wallBounce !== null || insideCurbClip !== null
         ? {
             ...summary,
             ...(failLateralNudgeM !== 0
               ? { failLateralNudgeM, failIsOutsideWall }
               : {}),
             ...(wallBounce ? { wallBounce } : {}),
+            ...(insideCurbClip ? { insideCurbClip } : {}),
           }
         : summary
     );

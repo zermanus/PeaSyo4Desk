@@ -104,6 +104,30 @@ struct GamepadMappingConfig {
     float edgeCompensation = 0.0f;
 };
 
+struct WindowClientBounds {
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t dpi = 96;
+    bool minimized = false;
+    bool visible = false;
+    bool fullscreen = true;
+};
+
+enum class TouchpadPosition : int32_t {
+    Top = 0,
+    Center = 1,
+    Bottom = 2,
+};
+
+struct TouchpadOverlayConfig {
+    TouchpadPosition position = TouchpadPosition::Center;
+    float scale = 1.0f;
+    float opacity = 0.6f;
+    bool enabled = true;
+};
+
 struct VideoStreamConfig {
     uint32_t width = 1920;
     uint32_t height = 1080;
@@ -115,6 +139,7 @@ struct VideoStreamConfig {
     VideoFormatMode videoFormat = VideoFormatMode::Default;
     float brightness = 1.0f;
     std::string title = "PeaSyo Native D3D11";
+    TouchpadOverlayConfig touchpad;
 };
 
 struct AudioStreamConfig {

@@ -1,4 +1,5 @@
-import { BrowserWindow, type WebContents } from "electron";
+import { BrowserWindow, screen, type WebContents } from "electron";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import peasyo from "../peasyoLib";
 import {
@@ -6,6 +7,8 @@ import {
   getNativePlayerCapabilities,
   type NativeControllerStateEvent,
   type NativePlayerEvent,
+  type NativeTouchpadConfig,
+  type NativeWindowBounds,
 } from "../nativePlayerLib";
 import {
   createNodeGamepadDriver,
@@ -21,6 +24,7 @@ const NET_STATS_POLL_INTERVAL_MS = 500;
 const NATIVE_STATS_LOG_INTERVAL_TICKS = 10;
 const WIRE_RTT_STALE_MS = 10000;
 const MAX_PENDING_TAKION_SEQS = 32;
+const CONTROLLER_BUTTON_PS = 1 << 15;
 const RUMBLE_INTENSITY_GAINS: Record<number, number> = {
   1: 0.35,
   2: 0.6,
@@ -60,6 +64,16 @@ type NativeStreamSessionArgs = {
 let streamSession: any = null;
 let streamSessionStarted = false;
 let streamWebContents: WebContents | null = null;
+let mainAppWindow: BrowserWindow | null = null;
+let overlayWindow: BrowserWindow | null = null;
+let overlayWindowReady = false;
+let pendingOpenMenuOnReady = false;
+let pendingNativeStreamConfig: Record<string, any> | null = null;
+let currentStreamHost = "";
+let virtualButtonsMask = 0;
+const virtualButtonTimers: Array<ReturnType<typeof setTimeout>> = [];
+let lastKnownControllerState: NativeControllerStateEvent | null = null;
+let autopilotHumanOverrideHandler: (() => void) | null = null;
 let nativeHandle: unknown = null;
 let nativeVideoConfig: {
   width: number;
@@ -195,6 +209,12 @@ const toRumbleUnit = (rawVal: unknown, rawPeak: unknown) => {
 };
 
 const focusElectronWindow = () => {
+  if (mainAppWindow && !mainAppWindow.isDestroyed()) {
+    if (mainAppWindow.isMinimized()) mainAppWindow.restore();
+    mainAppWindow.show();
+    mainAppWindow.focus();
+    return;
+  }
   if (!streamWebContents || streamWebContents.isDestroyed()) return;
   const win = BrowserWindow.fromWebContents(streamWebContents);
   if (win && !win.isDestroyed()) {
@@ -204,11 +224,185 @@ const focusElectronWindow = () => {
   }
 };
 
+const clearVirtualButtonTimers = () => {
+  while (virtualButtonTimers.length > 0) {
+    const timer = virtualButtonTimers.pop();
+    if (timer) clearTimeout(timer);
+  }
+  virtualButtonsMask = 0;
+};
+
 const restoreNativeWindow = () => {
   const binding = getNativePlayerBinding();
   if (!binding || !nativeHandle) return;
   binding.setWindowVisible(nativeHandle, true);
   binding.focusWindow(nativeHandle);
+};
+
+const normalizeTouchpadPosition = (value: unknown): "top" | "center" | "bottom" => {
+  const raw = String(value || "center").trim().toLowerCase();
+  if (raw === "top" || raw === "bottom") return raw;
+  return "center";
+};
+
+const syncOverlayBounds = (physBounds: NativeWindowBounds) => {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  if (physBounds.minimized || !physBounds.visible || physBounds.width < 1 || physBounds.height < 1) {
+    if (overlayWindow.isVisible()) {
+      overlayWindow.hide();
+    }
+    return;
+  }
+  try {
+    const dipRect = screen.screenToDipRect(overlayWindow, {
+      x: Math.round(physBounds.x),
+      y: Math.round(physBounds.y),
+      width: Math.round(physBounds.width),
+      height: Math.round(physBounds.height),
+    });
+    if (dipRect.width > 0 && dipRect.height > 0) {
+      overlayWindow.setBounds(dipRect, false);
+    }
+  } catch {
+    // ignore transient bounds sync error
+  }
+};
+
+const setOverlayState = (opts: {
+  visible?: boolean;
+  clickThrough?: boolean;
+  focus?: boolean;
+}) => {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  const binding = getNativePlayerBinding();
+  if (!opts.visible) {
+    if (overlayWindow.isVisible()) {
+      overlayWindow.hide();
+    }
+    if (binding && nativeHandle) {
+      binding.setOverlayOpen(nativeHandle, false);
+      binding.focusWindow(nativeHandle);
+    }
+    return;
+  }
+
+  if (binding && nativeHandle) {
+    const b = binding.getWindowBounds(nativeHandle);
+    if (b) syncOverlayBounds(b);
+    binding.setOverlayOpen(nativeHandle, true);
+  }
+
+  if (opts.clickThrough) {
+    overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+    overlayWindow.showInactive();
+  } else {
+    overlayWindow.setIgnoreMouseEvents(false);
+    if (opts.focus) {
+      overlayWindow.show();
+      overlayWindow.focus();
+    } else {
+      overlayWindow.showInactive();
+    }
+  }
+};
+
+const destroyOverlayWindow = () => {
+  const ov = overlayWindow;
+  overlayWindow = null;
+  overlayWindowReady = false;
+  pendingOpenMenuOnReady = false;
+  if (ov && !ov.isDestroyed()) {
+    try {
+      ov.destroy();
+    } catch {
+      // ignore
+    }
+  }
+};
+
+const resolveOverlayUrl = (locale: string) => {
+  const safeLocale = /^[a-zA-Z-]+$/.test(locale) ? locale : "en";
+  const mainUrl = mainAppWindow && !mainAppWindow.isDestroyed() ? mainAppWindow.webContents.getURL() : "";
+  if (mainUrl && !mainUrl.startsWith("app://")) {
+    try {
+      return new URL(`/${safeLocale}/nativeStream`, mainUrl).toString();
+    } catch {
+      // fallback below
+    }
+  }
+  return `app://./${safeLocale}/nativeStream`;
+};
+
+const startOverlayWindow = async (args: {
+  pendingConfig: Record<string, any>;
+  locale?: string;
+  mainWindow?: BrowserWindow | null;
+}) => {
+  if (args.mainWindow && !args.mainWindow.isDestroyed()) {
+    mainAppWindow = args.mainWindow;
+  }
+  if (streamSession || nativeHandle || overlayWindow) {
+    cleanupSession();
+  }
+
+  pendingNativeStreamConfig = args.pendingConfig || null;
+  overlayWindowReady = false;
+  pendingOpenMenuOnReady = false;
+
+  const refBounds =
+    mainAppWindow && !mainAppWindow.isDestroyed() ? mainAppWindow.getBounds() : { x: 0, y: 0, width: 1280, height: 720 };
+
+  overlayWindow = new BrowserWindow({
+    x: refBounds.x,
+    y: refBounds.y,
+    width: Math.max(320, refBounds.width),
+    height: Math.max(240, refBounds.height),
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    hasShadow: false,
+    skipTaskbar: true,
+    resizable: true,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    show: false,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      enableBlinkFeatures: "",
+      sandbox: false,
+      backgroundThrottling: false,
+      preload: path.join(__dirname, "preload.js"),
+    },
+  });
+
+  const createdOverlay = overlayWindow;
+  createdOverlay.setIgnoreMouseEvents(true, { forward: true });
+  createdOverlay.webContents.setBackgroundThrottling(false);
+  streamWebContents = createdOverlay.webContents;
+
+  createdOverlay.webContents.once("did-finish-load", () => {
+    if (overlayWindow !== createdOverlay || createdOverlay.isDestroyed()) return;
+    overlayWindowReady = true;
+    if (pendingOpenMenuOnReady) {
+      pendingOpenMenuOnReady = false;
+      sendToRenderer("native-stream-event", { type: "toggle_menu", value: true });
+    }
+  });
+
+  createdOverlay.on("closed", () => {
+    if (overlayWindow === createdOverlay) {
+      overlayWindow = null;
+      overlayWindowReady = false;
+      pendingOpenMenuOnReady = false;
+    }
+  });
+
+  const url = resolveOverlayUrl(String(args.locale || "en"));
+  await createdOverlay.loadURL(url);
+  return { started: true };
 };
 
 const roundMetric = (value: unknown, digits = 2) => {
@@ -347,6 +541,20 @@ const handleHapticsAsRumble = (frame: any) => {
 };
 
 const pushNativeControllerState = (state: NativeControllerStateEvent) => {
+  lastKnownControllerState = state;
+  if (autopilotHumanOverrideHandler) {
+    const hasHumanInput =
+      (state.buttons >>> 0) !== 0 ||
+      state.l2State > 16 ||
+      state.r2State > 16 ||
+      Math.abs(state.leftX) > 4000 ||
+      Math.abs(state.leftY) > 4000 ||
+      Math.abs(state.rightX) > 4000 ||
+      Math.abs(state.rightY) > 4000;
+    if (hasHumanInput) {
+      autopilotHumanOverrideHandler();
+    }
+  }
   if (!streamSession || !streamSessionStarted) return;
   lastTouchState = {
     touchIdNext: state.touchIdNext,
@@ -358,7 +566,7 @@ const pushNativeControllerState = (state: NativeControllerStateEvent) => {
 
   try {
     streamSession.setControllerState({
-      buttons: state.buttons >>> 0,
+      buttons: ((state.buttons >>> 0) | virtualButtonsMask) >>> 0,
       l2State: state.l2State,
       r2State: state.r2State,
       leftX: state.leftX,
@@ -388,12 +596,46 @@ const pushFallbackNodeControllerState = (state: NodeControllerStateSnapshot) => 
   try {
     streamSession.setControllerState({
       ...state,
+      buttons: ((state.buttons >>> 0) | virtualButtonsMask) >>> 0,
       touchIdNext: lastTouchState.touchIdNext,
       touches: lastTouchState.touches,
     });
   } catch (error: any) {
     log("fallback setControllerState failed", error?.message || String(error));
   }
+};
+
+const emitVirtualButtonsState = () => {
+  if (!streamSession || !streamSessionStarted) return;
+  const base = lastKnownControllerState;
+  try {
+    streamSession.setControllerState({
+      buttons: (((base?.buttons ?? 0) >>> 0) | virtualButtonsMask) >>> 0,
+      l2State: base?.l2State ?? 0,
+      r2State: base?.r2State ?? 0,
+      leftX: base?.leftX ?? 0,
+      leftY: base?.leftY ?? 0,
+      rightX: base?.rightX ?? 0,
+      rightY: base?.rightY ?? 0,
+      touchIdNext: lastTouchState.touchIdNext,
+      touches: lastTouchState.touches,
+    });
+  } catch (error: any) {
+    log("emitVirtualButtonsState failed", error?.message || String(error));
+  }
+};
+
+const pressPsButton = (longPress: boolean) => {
+  const durationMs = longPress ? 1200 : 160;
+  virtualButtonsMask = (virtualButtonsMask | CONTROLLER_BUTTON_PS) >>> 0;
+  emitVirtualButtonsState();
+  const timer = setTimeout(() => {
+    const idx = virtualButtonTimers.indexOf(timer);
+    if (idx >= 0) virtualButtonTimers.splice(idx, 1);
+    virtualButtonsMask = (virtualButtonsMask & ~CONTROLLER_BUTTON_PS) >>> 0;
+    emitVirtualButtonsState();
+  }, durationMs);
+  virtualButtonTimers.push(timer);
 };
 
 const stopFallbackGamepadDriver = () => {
@@ -479,8 +721,10 @@ const startNetStatsTimer = () => {
 };
 
 const cleanupSession = () => {
+  if (isShuttingDown) return;
   isShuttingDown = true;
   clearNetStatsTimer();
+  clearVirtualButtonTimers();
   stopFallbackGamepadDriver();
 
   microphoneClosing = true;
@@ -489,8 +733,8 @@ const cleanupSession = () => {
   microphoneRequested = false;
   microphoneCanUnmute = false;
 
+  const binding = getNativePlayerBinding();
   if (nativeHandle) {
-    const binding = getNativePlayerBinding();
     const h = nativeHandle;
     if (binding && verboseLogger) {
       try {
@@ -512,6 +756,13 @@ const cleanupSession = () => {
         // ignore final stats error
       }
     }
+    if (binding) {
+      try {
+        binding.attachOverlayHwnd(h, Buffer.alloc(8));
+      } catch {
+        // ignore
+      }
+    }
     nativeHandle = null;
     if (binding) {
       try {
@@ -526,6 +777,8 @@ const cleanupSession = () => {
       }
     }
   }
+
+  destroyOverlayWindow();
 
   if (streamSession) {
     try {
@@ -550,6 +803,9 @@ const cleanupSession = () => {
 
   nativeXInputActive = false;
   sessionGamepadButtonMapping = undefined;
+  lastKnownControllerState = null;
+  currentStreamHost = "";
+  pendingNativeStreamConfig = null;
   netStatsTickCount = 0;
   pendingTakionSeqSentAtMs.clear();
   wireRttEmaMs = 0;
@@ -558,19 +814,61 @@ const cleanupSession = () => {
   nativeVideoConfig = null;
   verboseLogger?.close();
   verboseLogger = null;
+
+  // Golden invariant: always restore main Electron window when native session stops
+  if (mainAppWindow && !mainAppWindow.isDestroyed()) {
+    try {
+      if (mainAppWindow.isMinimized()) mainAppWindow.restore();
+      mainAppWindow.show();
+      mainAppWindow.focus();
+      mainAppWindow.webContents.send("native-stream-ended", { stopped: true });
+    } catch {
+      // ignore
+    }
+  }
+
   isShuttingDown = false;
 };
 
 const handleNativeEvent = (ev: NativePlayerEvent) => {
   if (!ev || isShuttingDown) return;
+
+  if (ev.type === "window_bounds") {
+    const parts = String(ev.message || "").split(",");
+    if (parts.length >= 8) {
+      syncOverlayBounds({
+        x: Number(parts[0]) || 0,
+        y: Number(parts[1]) || 0,
+        width: Number(parts[2]) || 0,
+        height: Number(parts[3]) || 0,
+        dpi: Number(parts[4]) || 96,
+        minimized: parts[5] === "1",
+        visible: parts[6] === "1",
+        fullscreen: parts[7] === "1",
+      });
+    }
+    return;
+  }
+
+  if (ev.type === "menu_requested") {
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      setOverlayState({ visible: true, clickThrough: false, focus: true });
+      if (overlayWindowReady) {
+        sendToRenderer("native-stream-event", { type: "toggle_menu", value: true });
+      } else {
+        pendingOpenMenuOnReady = true;
+      }
+    }
+    return;
+  }
+
   log("native player event", ev);
   sendToRenderer("native-stream-event", ev);
 
   if (ev.type === "exit") {
-    void stopSession().then(() => {
-      focusElectronWindow();
-    });
+    void stopSession();
   } else if (ev.type === "error") {
+    setOverlayState({ visible: true, clickThrough: false, focus: true });
     sendToRenderer("native-stream-event", {
       type: "error",
       value: false,
@@ -640,7 +938,11 @@ const startSession = async (args: NativeStreamSessionArgs) => {
   isShuttingDown = false;
   microphoneClosing = false;
   streamWebContents =
-    args.targetWebContents && !args.targetWebContents.isDestroyed() ? args.targetWebContents : null;
+    overlayWindow && !overlayWindow.isDestroyed()
+      ? overlayWindow.webContents
+      : args.targetWebContents && !args.targetWebContents.isDestroyed()
+        ? args.targetWebContents
+        : null;
 
   try {
     if (typeof (peasyo as any).init === "function") {
@@ -649,6 +951,7 @@ const startSession = async (args: NativeStreamSessionArgs) => {
 
     const host = (args.streamHost || args.host || "").trim();
     if (!host) throw new Error("streamHost is required.");
+    currentStreamHost = host;
 
     const consoleInfo = args.consoleInfo || {};
     const registKey = (args.registKey || consoleInfo.rpRegistKey || consoleInfo.registKey || "").trim();
@@ -748,6 +1051,16 @@ const startSession = async (args: NativeStreamSessionArgs) => {
         edgeCompensation: Number.isFinite(Number(settings.edge_compensation))
           ? Number(settings.edge_compensation)
           : 0,
+        touchpadPosition: normalizeTouchpadPosition(
+          settings.stream_touchpad_position ?? settings.touchpad_position
+        ),
+        touchpadScale: Number.isFinite(Number(settings.stream_touchpad_scale ?? settings.touchpad_scale))
+          ? Math.max(0.5, Math.min(2.0, Number(settings.stream_touchpad_scale ?? settings.touchpad_scale)))
+          : 1.0,
+        touchpadOpacity: Number.isFinite(Number(settings.stream_touchpad_opacity ?? settings.touchpad_opacity))
+          ? Math.max(0.0, Math.min(0.8, Number(settings.stream_touchpad_opacity ?? settings.touchpad_opacity)))
+          : 0.6,
+        touchpadEnabled: true,
       },
       {
         onControllerState: pushNativeControllerState,
@@ -757,6 +1070,19 @@ const startSession = async (args: NativeStreamSessionArgs) => {
 
     if (!nativeHandle || !binding.start(nativeHandle)) {
       throw new Error("Failed to start Native D3D11 player.");
+    }
+
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      binding.attachOverlayHwnd(nativeHandle, overlayWindow.getNativeWindowHandle());
+      const bounds = binding.getWindowBounds(nativeHandle);
+      if (bounds) syncOverlayBounds(bounds);
+      overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+      overlayWindow.showInactive();
+    }
+
+    // Hide main Electron window so only a single window exists on screen and taskbar
+    if (mainAppWindow && !mainAppWindow.isDestroyed()) {
+      mainAppWindow.hide();
     }
 
     // Only run fallback SDL gamepad driver when native XInput does not detect a controller
@@ -813,16 +1139,14 @@ const startSession = async (args: NativeStreamSessionArgs) => {
           return;
         }
         if (name === "login_pin_request" || name === "keyboard_open") {
-          if (nativeHandle) {
-            binding.setWindowVisible(nativeHandle, false);
-          }
-          focusElectronWindow();
-        } else if (name === "keyboard_remote_close" || name === "connected") {
-          if (name === "connected") {
-            microphoneCanUnmute = true;
-            if (microphoneRequested) {
-              setMicrophoneEnabled(true);
-            }
+          setOverlayState({ visible: true, clickThrough: false, focus: true });
+        } else if (name === "keyboard_remote_close") {
+          // Renderer will hide overlay once modals close; refocus D3D11
+          restoreNativeWindow();
+        } else if (name === "connected") {
+          microphoneCanUnmute = true;
+          if (microphoneRequested) {
+            setMicrophoneEnabled(true);
           }
           restoreNativeWindow();
         }
@@ -1014,6 +1338,54 @@ const setMuted = (muted: boolean) => {
   }
 };
 
+const setBrightness = (percent: number) => {
+  const binding = getNativePlayerBinding();
+  if (binding && nativeHandle) {
+    const clamped = Math.max(25, Math.min(200, Number(percent) || 100));
+    binding.setBrightness(nativeHandle, clamped / 100);
+  }
+};
+
+const setTouchpadConfig = (cfg: Partial<NativeTouchpadConfig>) => {
+  const binding = getNativePlayerBinding();
+  if (binding && nativeHandle) {
+    binding.setTouchpadConfig(nativeHandle, {
+      position: normalizeTouchpadPosition(cfg?.position),
+      scale: Number.isFinite(Number(cfg?.scale)) ? Math.max(0.5, Math.min(2.0, Number(cfg.scale))) : 1.0,
+      opacity: Number.isFinite(Number(cfg?.opacity)) ? Math.max(0.0, Math.min(0.8, Number(cfg.opacity))) : 0.6,
+      enabled: cfg?.enabled !== false,
+      previewMs: Number.isFinite(Number(cfg?.previewMs)) ? Math.max(0, Math.trunc(Number(cfg.previewMs))) : 0,
+    });
+  }
+};
+
+const setFullscreen = (fullscreen: boolean) => {
+  const binding = getNativePlayerBinding();
+  if (binding && nativeHandle) {
+    binding.setFullscreen(nativeHandle, !!fullscreen);
+  }
+};
+
+const toggleFullscreen = () => {
+  const binding = getNativePlayerBinding();
+  if (!binding || !nativeHandle) return;
+  const stats = binding.getStats(nativeHandle);
+  binding.setFullscreen(nativeHandle, !(stats?.fullscreen ?? true));
+};
+
+const setAutopilotControllerState = (state: any) => {
+  if (!streamSession || !streamSessionStarted || !state) return;
+  try {
+    streamSession.setControllerState(state);
+  } catch (error: any) {
+    log("setAutopilotControllerState failed", error?.message || String(error));
+  }
+};
+
+const setAutopilotHumanOverrideHandler = (handler: (() => void) | null) => {
+  autopilotHumanOverrideHandler = handler;
+};
+
 const focusWindow = () => {
   restoreNativeWindow();
 };
@@ -1078,13 +1450,24 @@ const getPerformanceStats = () => {
 };
 
 export const NativeD3d11StreamSessionService = {
+  attachMainWindow: (win: BrowserWindow | null | undefined) => {
+    mainAppWindow = win && !win.isDestroyed() ? win : null;
+  },
   attachStreamWebContents: (wc: WebContents | null | undefined) => {
     streamWebContents = wc && !wc.isDestroyed() ? wc : null;
   },
+  isSessionActive: () => !!(nativeHandle || overlayWindow),
+  startOverlayWindow,
+  getPendingConfig: () => pendingNativeStreamConfig,
+  setOverlayState,
   startSocketServer: async () => ({ host: "127.0.0.1", port: 0, path: "", reused: false }),
   stopSocketServer: async () => ({ stopped: true }),
   startSession,
   setControllerStateDirect: () => undefined,
+  setAutopilotControllerState,
+  setAutopilotHumanOverrideHandler,
+  getCurrentStreamHost: () => currentStreamHost,
+  pressPsButton,
   sendKeyboardCommand,
   setLoginPin,
   setMicrophoneEnabled,
@@ -1096,5 +1479,9 @@ export const NativeD3d11StreamSessionService = {
   getPerformanceStats,
   setHudVisible,
   setMuted,
+  setBrightness,
+  setTouchpadConfig,
+  setFullscreen,
+  toggleFullscreen,
   focusWindow,
 };

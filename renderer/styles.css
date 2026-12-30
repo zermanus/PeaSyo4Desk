@@ -80,6 +80,14 @@ div#videoHolder.size_zoom video {
   object-fit: cover;
 }
 
+html.native-overlay-transparent,
+html.native-overlay-transparent body,
+html.native-overlay-transparent #__next {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden !important;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;

@@ -18,6 +18,25 @@ export type NativePlayerCapabilities = {
   adapterName: string;
 };
 
+export type NativeWindowBounds = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  dpi: number;
+  minimized: boolean;
+  visible: boolean;
+  fullscreen: boolean;
+};
+
+export type NativeTouchpadConfig = {
+  position: "top" | "center" | "bottom";
+  scale: number;
+  opacity: number;
+  enabled?: boolean;
+  previewMs?: number;
+};
+
 export type NativePlayerConfig = {
   width: number;
   height: number;
@@ -38,6 +57,10 @@ export type NativePlayerConfig = {
   isPs5: boolean;
   deadZone: number;
   edgeCompensation: number;
+  touchpadPosition?: "top" | "center" | "bottom";
+  touchpadScale?: number;
+  touchpadOpacity?: number;
+  touchpadEnabled?: boolean;
 };
 
 export type NativeControllerStateEvent = {
@@ -59,7 +82,15 @@ export type NativeControllerStateEvent = {
 };
 
 export type NativePlayerEvent = {
-  type: "exit" | "hud_toggled" | "mute_toggled" | "fullscreen_toggled" | "first_frame" | "error";
+  type:
+    | "exit"
+    | "menu_requested"
+    | "window_bounds"
+    | "hud_toggled"
+    | "mute_toggled"
+    | "fullscreen_toggled"
+    | "first_frame"
+    | "error";
   value: boolean;
   message?: string;
 };
@@ -119,6 +150,10 @@ export type NativePlayerBinding = {
   setBrightness(handle: unknown, brightness: number): void;
   setWindowVisible(handle: unknown, visible: boolean): void;
   focusWindow(handle: unknown): void;
+  getWindowBounds(handle: unknown): NativeWindowBounds | null;
+  attachOverlayHwnd(handle: unknown, hwndBuffer: Buffer): boolean;
+  setOverlayOpen(handle: unknown, open: boolean): void;
+  setTouchpadConfig(handle: unknown, config: NativeTouchpadConfig): void;
   getStats(handle: unknown): NativePlayerStats | null;
 };
 

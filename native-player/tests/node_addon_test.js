@@ -11,6 +11,10 @@ assert.equal(typeof native.start, "function", "start must be a function");
 assert.equal(typeof native.stop, "function", "stop must be a function");
 assert.equal(typeof native.destroy, "function", "destroy must be a function");
 assert.equal(typeof native.getStats, "function", "getStats must be a function");
+assert.equal(typeof native.getWindowBounds, "function", "getWindowBounds must be a function");
+assert.equal(typeof native.attachOverlayHwnd, "function", "attachOverlayHwnd must be a function");
+assert.equal(typeof native.setOverlayOpen, "function", "setOverlayOpen must be a function");
+assert.equal(typeof native.setTouchpadConfig, "function", "setTouchpadConfig must be a function");
 
 const caps = native.getCapabilities();
 console.log("[node_addon_test] Capabilities:", caps);
@@ -50,6 +54,19 @@ native.updateNetStats(handle, {
 });
 native.setHudVisible(handle, true);
 native.setMuted(handle, true);
+native.setTouchpadConfig(handle, {
+  position: "bottom",
+  scale: 1.2,
+  opacity: 0.5,
+  enabled: true,
+  previewMs: 500,
+});
+native.setOverlayOpen(handle, false);
+const detOk = native.attachOverlayHwnd(handle, Buffer.alloc(8));
+assert.equal(detOk, true, "attachOverlayHwnd(0) detach must succeed");
+const bounds = native.getWindowBounds(handle);
+console.log("[node_addon_test] Bounds:", bounds);
+assert.ok(bounds && bounds.width > 0 && bounds.height > 0, "window bounds must have positive dimensions");
 
 setTimeout(() => {
   const stats = native.getStats(handle);

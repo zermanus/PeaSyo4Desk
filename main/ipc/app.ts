@@ -2247,6 +2247,11 @@ export default class IpcApp extends IpcBase {
 
   toggleFullscreen() {
     return new Promise((resolve) => {
+      if (StreamSessionManager.isNativeStreamActive()) {
+        StreamSessionManager.toggleNativeFullscreen();
+        resolve({});
+        return;
+      }
       const isFullScreen = this._application._mainWindow.isFullScreen();
       this._application._mainWindow.setFullScreen(!isFullScreen);
       resolve({})
@@ -2380,6 +2385,7 @@ export default class IpcApp extends IpcBase {
   }
 
   async startStreamSession(data: any) {
+    StreamSessionManager.attachMainWindow(this._application._mainWindow);
     const settings = this.getSettings();
     const streamData = await this.refreshPsnLoginInfoBeforeStream(data);
     return StreamSessionManager.startSession({
@@ -2387,6 +2393,45 @@ export default class IpcApp extends IpcBase {
       settings,
       targetWebContents: this._application._mainWindow?.webContents || null,
     });
+  }
+
+  async startNativeStreamOverlay(data: { pendingConfig?: Record<string, any>; locale?: string }) {
+    StreamSessionManager.attachMainWindow(this._application._mainWindow);
+    return StreamSessionManager.startNativeStreamOverlay({
+      pendingConfig: data?.pendingConfig || {},
+      locale: data?.locale || "en",
+      mainWindow: this._application._mainWindow,
+    });
+  }
+
+  getPendingNativeStreamConfig() {
+    return Promise.resolve(StreamSessionManager.getPendingNativeStreamConfig());
+  }
+
+  setNativeOverlayState(data: { visible?: boolean; clickThrough?: boolean; focus?: boolean }) {
+    StreamSessionManager.setNativeOverlayState(data || {});
+    return Promise.resolve({ ok: true });
+  }
+
+  setNativeStreamBrightness(data: { brightness?: number }) {
+    StreamSessionManager.setNativeBrightness(Number(data?.brightness) || 100);
+    return Promise.resolve({ ok: true });
+  }
+
+  setNativeStreamTouchpad(data: {
+    position?: "top" | "center" | "bottom";
+    scale?: number;
+    opacity?: number;
+    enabled?: boolean;
+    previewMs?: number;
+  }) {
+    StreamSessionManager.setNativeTouchpadConfig(data || {});
+    return Promise.resolve({ ok: true });
+  }
+
+  pressNativePsButton(data: { longPress?: boolean }) {
+    StreamSessionManager.pressNativePsButton(!!data?.longPress);
+    return Promise.resolve({ ok: true });
   }
 
   async requestMicrophoneAccess() {

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <d3d11.h>
@@ -32,9 +33,11 @@ struct TouchInputSnapshot {
 
 struct D3D11RendererCallbacks {
     std::function<void()> onExitRequested;
+    std::function<void()> onMenuRequested;
     std::function<void(bool)> onHudToggled;
     std::function<void()> onMuteToggleRequested;
     std::function<void(bool)> onFullscreenToggled;
+    std::function<void(const WindowClientBounds&)> onWindowBoundsChanged;
     std::function<void(const std::string&)> onFirstFramePresented;
     std::function<void(const TouchInputSnapshot&)> onTouchStateChange;
     std::function<void(const std::string&)> onError;
@@ -110,6 +113,11 @@ public:
     void setWindowVisible(bool visible);
     void focusWindow();
 
+    WindowClientBounds getWindowBounds() const;
+    bool attachOverlayHwnd(uintptr_t overlayHwnd);
+    void setOverlayOpen(bool open);
+    void setTouchpadConfig(const TouchpadOverlayConfig& config, uint32_t previewMs = 0);
+
     // Stats readouts
     uint64_t getPresentedFrames() const { return presentedFrames_.load(); }
     uint64_t getDroppedFrames() const { return droppedFrames_.load(); }
@@ -156,11 +164,33 @@ private:
         float a;
     };
 
+    struct FloatRect {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        bool contains(float px, float py) const {
+            return px >= x && px <= x + w && py >= y && py <= y + h;
+        }
+    };
+
     struct ActiveTouchPoint {
         DWORD winId = 0;
         int32_t psId = -1;
         uint16_t x = 0;
         uint16_t y = 0;
+        float clientX = 0.0f;
+        float clientY = 0.0f;
+        float startClientX = 0.0f;
+        float startClientY = 0.0f;
+        int64_t downQpc = 0;
+        std::vector<std::pair<float, float>> trail;
+    };
+
+    struct TouchRipple {
+        float x = 0.0f;
+        float y = 0.0f;
+        int64_t startQpc = 0;
     };
 
     bool compileShaders(std::string& errorOut);
@@ -170,15 +200,20 @@ private:
     bool createBackBufferRtv();
     void resizeSwapChain(uint32_t width, uint32_t height);
     void applyWindowStyle(bool fullscreen);
+    void updateAndNotifyBounds();
+    FloatRect computeTouchpadRect(uint32_t vpW, uint32_t vpH) const;
+    FloatRect computeMenuPillRect(uint32_t vpW, uint32_t vpH) const;
+    void wakeTouchUi(double durationMs);
     void renderFrame(int slotIdx, bool isNewFrame);
+    void renderTouchpadAndMenuOverlay(uint32_t viewportW, uint32_t viewportH);
     void renderHudOverlay(uint32_t viewportW, uint32_t viewportH);
     void presentThreadMain();
     void emitTouchState();
-    void handlePointerDown(DWORD id, int x, int y, bool isClickButton);
-    void handlePointerMove(DWORD id, int x, int y);
-    void handlePointerUp(DWORD id);
-    uint16_t mapClientXToTouchpad(int x) const;
-    uint16_t mapClientYToTouchpad(int y) const;
+    void handlePointerDown(DWORD id, float x, float y, const FloatRect& pad);
+    void handlePointerMove(DWORD id, float x, float y, const FloatRect& pad);
+    void handlePointerUp(DWORD id, float x, float y);
+    uint16_t mapClientXToTouchpad(float x, const FloatRect& pad) const;
+    uint16_t mapClientYToTouchpad(float y, const FloatRect& pad) const;
 
     static LRESULT CALLBACK windowProcStatic(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -231,6 +266,19 @@ private:
 
     HWND hwnd_ = nullptr;
     WINDOWPLACEMENT savedPlacement_ = { sizeof(WINDOWPLACEMENT) };
+    bool hasSavedWindowedPlacement_ = false;
+    uint32_t windowDpi_ = 96;
+    mutable std::mutex boundsMutex_;
+    WindowClientBounds cachedBounds_;
+    std::atomic<uintptr_t> overlayHwnd_{0};
+    std::atomic<bool> overlayOpen_{false};
+    mutable std::mutex touchpadCfgMutex_;
+    TouchpadOverlayConfig touchpadCfg_;
+    int64_t touchpadPreviewUntilQpc_ = 0;
+    int64_t uiVisibleUntilQpc_ = 0;
+    int64_t touchButtonReleaseAtQpc_ = 0;
+    std::vector<TouchRipple> touchRipples_;
+    bool lastUiDrawnVisible_ = false;
     std::atomic<uint32_t> clientWidth_{1280};
     std::atomic<uint32_t> clientHeight_{720};
     std::atomic<uint32_t> pendingResizeW_{0};

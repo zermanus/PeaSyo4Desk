@@ -210,6 +210,12 @@ VideoFormatMode parseVideoFormat(const std::string& s) {
     return VideoFormatMode::Default;
 }
 
+TouchpadPosition parseTouchpadPosition(const std::string& s) {
+    if (s == "top") return TouchpadPosition::Top;
+    if (s == "bottom") return TouchpadPosition::Bottom;
+    return TouchpadPosition::Center;
+}
+
 napi_value fnGetCapabilities(napi_env env, napi_callback_info) {
     auto caps = NativePlayer::getCapabilities();
     napi_value obj = nullptr;
@@ -243,6 +249,10 @@ napi_value fnCreatePlayer(napi_env env, napi_callback_info info) {
         wrap->config.video.videoFormat = parseVideoFormat(getPropString(env, cfg, "videoFormat", "default"));
         wrap->config.video.brightness = static_cast<float>(getPropDouble(env, cfg, "brightness", 1.0));
         wrap->config.video.title = getPropString(env, cfg, "title", "PeaSyo Native D3D11");
+        wrap->config.video.touchpad.position = parseTouchpadPosition(getPropString(env, cfg, "touchpadPosition", "center"));
+        wrap->config.video.touchpad.scale = static_cast<float>(getPropDouble(env, cfg, "touchpadScale", 1.0));
+        wrap->config.video.touchpad.opacity = static_cast<float>(getPropDouble(env, cfg, "touchpadOpacity", 0.6));
+        wrap->config.video.touchpad.enabled = getPropBool(env, cfg, "touchpadEnabled", true);
 
         wrap->config.audio.channels = static_cast<uint32_t>(std::max(1, getPropInt32(env, cfg, "audioChannels", 2)));
         wrap->config.audio.sampleRate = static_cast<uint32_t>(std::max(8000, getPropInt32(env, cfg, "audioSampleRate", 48000)));
@@ -545,6 +555,89 @@ napi_value fnFocusWindow(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+napi_value fnGetWindowBounds(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto* wrap = (argc >= 1) ? unwrapWrapper(env, argv[0]) : nullptr;
+    if (!wrap || wrap->destroyed || !wrap->player) {
+        napi_value nullVal = nullptr;
+        napi_get_null(env, &nullVal);
+        return nullVal;
+    }
+
+    auto b = wrap->player->getWindowBounds();
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    setPropInt32(env, obj, "x", b.x);
+    setPropInt32(env, obj, "y", b.y);
+    setPropUint32(env, obj, "width", b.width);
+    setPropUint32(env, obj, "height", b.height);
+    setPropUint32(env, obj, "dpi", b.dpi);
+    setPropBool(env, obj, "minimized", b.minimized);
+    setPropBool(env, obj, "visible", b.visible);
+    setPropBool(env, obj, "fullscreen", b.fullscreen);
+    return obj;
+}
+
+napi_value fnAttachOverlayHwnd(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto* wrap = (argc >= 2) ? unwrapWrapper(env, argv[0]) : nullptr;
+    bool ok = false;
+    if (wrap && !wrap->destroyed && wrap->player) {
+        const uint8_t* ptr = nullptr;
+        size_t len = 0;
+        if (extractBufferBytes(env, argv[1], &ptr, &len) && ptr && len >= sizeof(uint64_t)) {
+            uint64_t hwndVal = 0;
+            std::memcpy(&hwndVal, ptr, sizeof(uint64_t));
+            ok = wrap->player->attachOverlayHwnd(static_cast<uintptr_t>(hwndVal));
+        } else if (len >= sizeof(uint32_t) && ptr) {
+            uint32_t hwndVal = 0;
+            std::memcpy(&hwndVal, ptr, sizeof(uint32_t));
+            ok = wrap->player->attachOverlayHwnd(static_cast<uintptr_t>(hwndVal));
+        }
+    }
+    napi_value ret = nullptr;
+    napi_get_boolean(env, ok, &ret);
+    return ret;
+}
+
+napi_value fnSetOverlayOpen(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto* wrap = (argc >= 2) ? unwrapWrapper(env, argv[0]) : nullptr;
+    if (wrap && !wrap->destroyed && wrap->player) {
+        bool v = false;
+        napi_get_value_bool(env, argv[1], &v);
+        wrap->player->setOverlayOpen(v);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value fnSetTouchpadConfig(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto* wrap = (argc >= 2) ? unwrapWrapper(env, argv[0]) : nullptr;
+    if (wrap && !wrap->destroyed && wrap->player) {
+        TouchpadOverlayConfig cfg;
+        cfg.position = parseTouchpadPosition(getPropString(env, argv[1], "position", "center"));
+        cfg.scale = static_cast<float>(getPropDouble(env, argv[1], "scale", 1.0));
+        cfg.opacity = static_cast<float>(getPropDouble(env, argv[1], "opacity", 0.6));
+        cfg.enabled = getPropBool(env, argv[1], "enabled", true);
+        uint32_t previewMs = static_cast<uint32_t>(std::max(0, getPropInt32(env, argv[1], "previewMs", 0)));
+        wrap->player->setTouchpadConfig(cfg, previewMs);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 napi_value fnGetStats(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1] = {};
@@ -618,6 +711,10 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
     exportFn(env, exports, "setBrightness", fnSetBrightness);
     exportFn(env, exports, "setWindowVisible", fnSetWindowVisible);
     exportFn(env, exports, "focusWindow", fnFocusWindow);
+    exportFn(env, exports, "getWindowBounds", fnGetWindowBounds);
+    exportFn(env, exports, "attachOverlayHwnd", fnAttachOverlayHwnd);
+    exportFn(env, exports, "setOverlayOpen", fnSetOverlayOpen);
+    exportFn(env, exports, "setTouchpadConfig", fnSetTouchpadConfig);
     exportFn(env, exports, "getStats", fnGetStats);
 
     return exports;

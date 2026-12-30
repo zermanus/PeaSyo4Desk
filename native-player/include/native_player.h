@@ -51,6 +51,11 @@ public:
     void setWindowVisible(bool visible);
     void focusWindow();
 
+    WindowClientBounds getWindowBounds() const;
+    bool attachOverlayHwnd(uintptr_t overlayHwnd);
+    void setOverlayOpen(bool open);
+    void setTouchpadConfig(const TouchpadOverlayConfig& config, uint32_t previewMs = 0);
+
     NativeStatsSnapshot getStats() const;
 
 private:

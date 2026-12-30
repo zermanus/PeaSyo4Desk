@@ -24,6 +24,8 @@ type TouchpadPosition = "top" | "center" | "bottom";
 type ActionBarProps = {
   type?: string;
   connectState?: string;
+  open?: boolean;
+  hideTriggerButton?: boolean;
   audioMuted?: boolean;
   microphoneEnabled?: boolean;
   brightnessLabel?: string;
@@ -54,6 +56,7 @@ function ActionBar(props: ActionBarProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const isConnected = props.connectState === CONNECTED;
+  const isDrawerOpen = typeof props.open === "boolean" ? props.open : drawerOpen;
 
   const setDrawerVisibility = (open: boolean) => {
     setDrawerOpen(open);
@@ -91,16 +94,18 @@ function ActionBar(props: ActionBarProps) {
 
   return (
     <div id="actionBar">
-      <Button
-        variant="bordered"
-        size="sm"
-        style={{ color: "#fff" }}
-        onPress={() => setDrawerVisibility(true)}
-      >
-        {t("Menu")}
-      </Button>
+      {!props.hideTriggerButton ? (
+        <Button
+          variant="bordered"
+          size="sm"
+          style={{ color: "#fff" }}
+          onPress={() => setDrawerVisibility(true)}
+        >
+          {t("Menu")}
+        </Button>
+      ) : null}
 
-      <Drawer isOpen={drawerOpen} onOpenChange={setDrawerVisibility} placement="right" size="xs">
+      <Drawer isOpen={isDrawerOpen} onOpenChange={setDrawerVisibility} placement="right" size="xs">
         <DrawerContent className="h-[100dvh] max-h-[100dvh] overflow-hidden text-sm">
           <>
             <DrawerBody className="h-full min-h-0 overflow-hidden p-0">

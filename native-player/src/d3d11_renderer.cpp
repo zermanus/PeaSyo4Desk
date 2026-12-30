@@ -7,7 +7,12 @@
 #include <cstring>
 #include <d3dcompiler.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -324,6 +329,33 @@ uint32_t queryMonitorRefreshRate(HMONITOR monitor) {
         }
     }
     return 60;
+}
+
+uint32_t queryWindowDpi(HWND hwnd) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (!user32) return nullptr;
+        return reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
+    }();
+    if (fn && hwnd) {
+        UINT dpi = fn(hwnd);
+        if (dpi >= 72 && dpi <= 480) {
+            return static_cast<uint32_t>(dpi);
+        }
+    }
+    return 96;
+}
+
+HICON loadHostExeIcon() {
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        HICON icon = ExtractIconW(GetModuleHandleW(nullptr), exePath, 0);
+        if (icon && reinterpret_cast<uintptr_t>(icon) > 1) {
+            return icon;
+        }
+    }
+    return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 HRESULT compileHlsl(const char* src, const char* entry, const char* target, ID3DBlob** outBlob, std::string& errorOut) {
@@ -645,6 +677,12 @@ bool D3D11Renderer::initDevice(const VideoStreamConfig& config, std::string& err
     fullscreen_.store(config.fullscreen);
     videoFormat_.store(static_cast<int32_t>(config.videoFormat));
     brightness_.store(std::clamp(config.brightness, 0.25f, 2.0f));
+    {
+        std::lock_guard<std::mutex> lock(touchpadCfgMutex_);
+        touchpadCfg_ = config.touchpad;
+        touchpadCfg_.scale = std::clamp(touchpadCfg_.scale, 0.5f, 2.0f);
+        touchpadCfg_.opacity = std::clamp(touchpadCfg_.opacity, 0.0f, 0.8f);
+    }
 
     if (device_) {
         return true;
@@ -1113,7 +1151,10 @@ void D3D11Renderer::applyWindowStyle(bool fullscreen) {
     if (!hwnd_) return;
     DWORD style = static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_STYLE));
     if (fullscreen) {
-        GetWindowPlacement(hwnd_, &savedPlacement_);
+        if (!fullscreen_.load()) {
+            GetWindowPlacement(hwnd_, &savedPlacement_);
+            hasSavedWindowedPlacement_ = true;
+        }
         HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi = { sizeof(mi) };
         GetMonitorInfoW(monitor, &mi);
@@ -1130,15 +1171,146 @@ void D3D11Renderer::applyWindowStyle(bool fullscreen) {
         refreshRateHz_ = queryMonitorRefreshRate(monitor);
     } else {
         SetWindowLongW(hwnd_, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
-        SetWindowPlacement(hwnd_, &savedPlacement_);
-        SetWindowPos(
-            hwnd_,
-            nullptr,
-            0, 0, 1280, 720,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
-        );
+        if (hasSavedWindowedPlacement_) {
+            SetWindowPlacement(hwnd_, &savedPlacement_);
+            SetWindowPos(
+                hwnd_,
+                nullptr,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+            );
+        } else {
+            HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi = { sizeof(mi) };
+            GetMonitorInfoW(monitor, &mi);
+            int w = 1280;
+            int h = 720;
+            int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
+            int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+            SetWindowPos(
+                hwnd_,
+                nullptr,
+                x, y, w, h,
+                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+            );
+        }
     }
     fullscreen_.store(fullscreen);
+    windowDpi_ = queryWindowDpi(hwnd_);
+    updateAndNotifyBounds();
+    needsRedraw_.store(true);
+    if (frameReadyEvent_) SetEvent(frameReadyEvent_);
+}
+
+void D3D11Renderer::updateAndNotifyBounds() {
+    if (!hwnd_) return;
+    POINT pt = { 0, 0 };
+    ClientToScreen(hwnd_, &pt);
+    RECT rc = {};
+    GetClientRect(hwnd_, &rc);
+    WindowClientBounds b;
+    b.x = pt.x;
+    b.y = pt.y;
+    b.width = static_cast<uint32_t>(std::max<LONG>(0, rc.right - rc.left));
+    b.height = static_cast<uint32_t>(std::max<LONG>(0, rc.bottom - rc.top));
+    b.dpi = queryWindowDpi(hwnd_);
+    b.minimized = (IsIconic(hwnd_) != FALSE);
+    b.visible = (IsWindowVisible(hwnd_) != FALSE);
+    b.fullscreen = fullscreen_.load();
+    windowDpi_ = b.dpi;
+    {
+        std::lock_guard<std::mutex> lock(boundsMutex_);
+        cachedBounds_ = b;
+    }
+    if (callbacks_.onWindowBoundsChanged) {
+        callbacks_.onWindowBoundsChanged(b);
+    }
+}
+
+WindowClientBounds D3D11Renderer::getWindowBounds() const {
+    std::lock_guard<std::mutex> lock(boundsMutex_);
+    return cachedBounds_;
+}
+
+bool D3D11Renderer::attachOverlayHwnd(uintptr_t overlayHwnd) {
+    HWND prev = reinterpret_cast<HWND>(overlayHwnd_.exchange(overlayHwnd));
+    if (overlayHwnd == 0) {
+        if (prev && IsWindow(prev)) {
+            SetWindowLongPtrW(prev, GWLP_HWNDPARENT, 0);
+        }
+        return true;
+    }
+    HWND ov = reinterpret_cast<HWND>(overlayHwnd);
+    if (!hwnd_ || !IsWindow(hwnd_) || !IsWindow(ov)) {
+        overlayHwnd_.store(0);
+        return false;
+    }
+    SetWindowLongPtrW(ov, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(hwnd_));
+    return true;
+}
+
+void D3D11Renderer::setOverlayOpen(bool open) {
+    overlayOpen_.store(open);
+    needsRedraw_.store(true);
+    if (frameReadyEvent_) SetEvent(frameReadyEvent_);
+}
+
+void D3D11Renderer::setTouchpadConfig(const TouchpadOverlayConfig& config, uint32_t previewMs) {
+    {
+        std::lock_guard<std::mutex> lock(touchpadCfgMutex_);
+        touchpadCfg_.position = config.position;
+        touchpadCfg_.scale = std::clamp(config.scale, 0.5f, 2.0f);
+        touchpadCfg_.opacity = std::clamp(config.opacity, 0.0f, 0.8f);
+        touchpadCfg_.enabled = config.enabled;
+        if (previewMs > 0) {
+            touchpadPreviewUntilQpc_ = queryQpcNow() + (queryQpcFreq() * static_cast<int64_t>(previewMs)) / 1000LL;
+        }
+    }
+    needsRedraw_.store(true);
+    if (frameReadyEvent_) SetEvent(frameReadyEvent_);
+}
+
+D3D11Renderer::FloatRect D3D11Renderer::computeTouchpadRect(uint32_t vpW, uint32_t vpH) const {
+    TouchpadOverlayConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(touchpadCfgMutex_);
+        cfg = touchpadCfg_;
+    }
+    const float dpiScale = std::max(1.0f, static_cast<float>(windowDpi_) / 96.0f);
+    const float w = std::clamp(280.0f * dpiScale * cfg.scale, 120.0f, static_cast<float>(vpW) * 0.85f);
+    const float h = std::clamp(160.0f * dpiScale * cfg.scale, 70.0f, static_cast<float>(vpH) * 0.70f);
+    const float x = (static_cast<float>(vpW) - w) * 0.5f;
+    const float margin = std::max(16.0f * dpiScale, static_cast<float>(vpH) * 0.08f);
+    float y = (static_cast<float>(vpH) - h) * 0.5f;
+    if (cfg.position == TouchpadPosition::Top) {
+        y = margin;
+    } else if (cfg.position == TouchpadPosition::Bottom) {
+        y = static_cast<float>(vpH) - h - margin;
+    }
+    return { x, y, w, h };
+}
+
+D3D11Renderer::FloatRect D3D11Renderer::computeMenuPillRect(uint32_t vpW, uint32_t vpH) const {
+    (void)vpH;
+    const float dpiScale = std::max(1.0f, static_cast<float>(windowDpi_) / 96.0f);
+    const float w = 72.0f * dpiScale;
+    const float h = 30.0f * dpiScale;
+    const float x = static_cast<float>(vpW) - w - 10.0f * dpiScale;
+    const float y = 8.0f * dpiScale;
+    return { x, y, w, h };
+}
+
+void D3D11Renderer::wakeTouchUi(double durationMs) {
+    const int64_t now = queryQpcNow();
+    const bool wasVisible = (now < uiVisibleUntilQpc_);
+    const int64_t target = now + static_cast<int64_t>((static_cast<double>(queryQpcFreq()) * durationMs) / 1000.0);
+    if (target > uiVisibleUntilQpc_) {
+        uiVisibleUntilQpc_ = target;
+    }
+    if (!wasVisible) {
+        needsRedraw_.store(true);
+        if (frameReadyEvent_) SetEvent(frameReadyEvent_);
+    }
 }
 
 void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
@@ -1244,6 +1416,8 @@ void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
         ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
         context_->PSSetShaderResources(0, 2, nullSrvs);
 
+        renderTouchpadAndMenuOverlay(vpW, vpH);
+
         if (hudVisible_.load()) {
             renderHudOverlay(vpW, vpH);
         }
@@ -1305,6 +1479,221 @@ void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
             callbacks_.onFirstFramePresented(diag);
         }
     }
+}
+
+void D3D11Renderer::renderTouchpadAndMenuOverlay(uint32_t viewportW, uint32_t viewportH) {
+    if (!hudVS_ || !hudPS_ || !hudLayout_ || !hudFontSrv_ || !hudSampler_ || !hudBlend_) {
+        return;
+    }
+
+    const int64_t now = queryQpcNow();
+    TouchpadOverlayConfig cfg;
+    int64_t previewUntil = 0;
+    {
+        std::lock_guard<std::mutex> lock(touchpadCfgMutex_);
+        cfg = touchpadCfg_;
+        previewUntil = touchpadPreviewUntilQpc_;
+    }
+
+    const bool hasActiveTouch = (activeTouches_[0].psId >= 0 || activeTouches_[1].psId >= 0);
+    const bool hasRipples = !touchRipples_.empty();
+    const bool uiActive = (now < uiVisibleUntilQpc_);
+    const bool showMenu = !overlayOpen_.load() && uiActive;
+    const bool showPad = cfg.enabled && (uiActive || (now < previewUntil) || hasActiveTouch || hasRipples);
+
+    lastUiDrawnVisible_ = showMenu || showPad;
+    if (!showMenu && !showPad) {
+        return;
+    }
+
+    const float dpiScale = std::max(1.0f, static_cast<float>(windowDpi_) / 96.0f);
+    std::vector<HudVertex> verts;
+    verts.reserve(512);
+
+    auto toNdcX = [viewportW](float px) { return (px / static_cast<float>(viewportW)) * 2.0f - 1.0f; };
+    auto toNdcY = [viewportH](float py) { return 1.0f - (py / static_cast<float>(viewportH)) * 2.0f; };
+
+    auto pushQuad = [&](float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, float r, float g, float b, float a) {
+        float nx0 = toNdcX(x0), ny0 = toNdcY(y0);
+        float nx1 = toNdcX(x1), ny1 = toNdcY(y1);
+        verts.push_back({ nx0, ny0, u0, v0, r, g, b, a });
+        verts.push_back({ nx1, ny0, u1, v0, r, g, b, a });
+        verts.push_back({ nx0, ny1, u0, v1, r, g, b, a });
+        verts.push_back({ nx0, ny1, u0, v1, r, g, b, a });
+        verts.push_back({ nx1, ny0, u1, v0, r, g, b, a });
+        verts.push_back({ nx1, ny1, u1, v1, r, g, b, a });
+    };
+
+    auto pushBorder = [&](const FloatRect& rect, float t, float r, float g, float b, float a) {
+        pushQuad(rect.x, rect.y, rect.x + rect.w, rect.y + t, -1, -1, -1, -1, r, g, b, a);
+        pushQuad(rect.x, rect.y + rect.h - t, rect.x + rect.w, rect.y + rect.h, -1, -1, -1, -1, r, g, b, a);
+        pushQuad(rect.x, rect.y, rect.x + t, rect.y + rect.h, -1, -1, -1, -1, r, g, b, a);
+        pushQuad(rect.x + rect.w - t, rect.y, rect.x + rect.w, rect.y + rect.h, -1, -1, -1, -1, r, g, b, a);
+    };
+
+    auto pushText = [&](const char* text, float tx, float ty, float scale, float r, float g, float b, float a) {
+        float cx = tx;
+        const float charW = kCellW * scale;
+        for (const char* p = text; *p; ++p) {
+            unsigned char ch = static_cast<unsigned char>(*p);
+            if (ch < 32 || ch > 126) ch = '?';
+            int idx = ch - 32;
+            int col = idx % kFontAtlasCols;
+            int row = idx / kFontAtlasCols;
+            float u0 = static_cast<float>(col * kCellW) / static_cast<float>(kAtlasW);
+            float v0 = static_cast<float>(row * kCellH) / static_cast<float>(kAtlasH);
+            float u1 = static_cast<float>(col * kCellW + kGlyphW) / static_cast<float>(kAtlasW);
+            float v1 = static_cast<float>(row * kCellH + kGlyphH) / static_cast<float>(kAtlasH);
+            pushQuad(cx, ty, cx + kGlyphW * scale, ty + kGlyphH * scale, u0, v0, u1, v1, r, g, b, a);
+            cx += charW;
+        }
+    };
+
+    auto pushSegment = [&](float x0, float y0, float x1, float y1, float halfW, float r, float g, float b, float a) {
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float len = std::hypot(dx, dy);
+        if (len < 0.5f) return;
+        const float nx = -dy / len * halfW;
+        const float ny = dx / len * halfW;
+        float ax = toNdcX(x0 + nx), ay = toNdcY(y0 + ny);
+        float bx = toNdcX(x0 - nx), by = toNdcY(y0 - ny);
+        float cx = toNdcX(x1 + nx), cy = toNdcY(y1 + ny);
+        float dxN = toNdcX(x1 - nx), dyN = toNdcY(y1 - ny);
+        verts.push_back({ ax, ay, -1, -1, r, g, b, a });
+        verts.push_back({ bx, by, -1, -1, r, g, b, a });
+        verts.push_back({ cx, cy, -1, -1, r, g, b, a });
+        verts.push_back({ cx, cy, -1, -1, r, g, b, a });
+        verts.push_back({ bx, by, -1, -1, r, g, b, a });
+        verts.push_back({ dxN, dyN, -1, -1, r, g, b, a });
+    };
+
+    auto pushCircle = [&](float cx, float cy, float radius, int segs, float r, float g, float b, float a) {
+        constexpr float kTwoPi = 6.28318530718f;
+        const float ncx = toNdcX(cx);
+        const float ncy = toNdcY(cy);
+        for (int i = 0; i < segs; ++i) {
+            float a0 = kTwoPi * static_cast<float>(i) / static_cast<float>(segs);
+            float a1 = kTwoPi * static_cast<float>(i + 1) / static_cast<float>(segs);
+            verts.push_back({ ncx, ncy, -1, -1, r, g, b, a });
+            verts.push_back({ toNdcX(cx + std::cos(a0) * radius), toNdcY(cy + std::sin(a0) * radius), -1, -1, r, g, b, a });
+            verts.push_back({ toNdcX(cx + std::cos(a1) * radius), toNdcY(cy + std::sin(a1) * radius), -1, -1, r, g, b, a });
+        }
+    };
+
+    if (showPad) {
+        const FloatRect pad = computeTouchpadRect(viewportW, viewportH);
+        const float op = std::clamp(cfg.opacity, 0.0f, 0.8f);
+        if (op > 0.01f) {
+            pushQuad(pad.x, pad.y, pad.x + pad.w, pad.y + pad.h, -1, -1, -1, -1, 0.067f, 0.094f, 0.153f, 0.55f * op);
+            pushBorder(pad, std::max(1.0f, dpiScale), 1.0f, 1.0f, 1.0f, 0.30f * op);
+
+            const float step = std::max(16.0f * dpiScale, 18.0f * dpiScale * std::min(cfg.scale, 1.4f));
+            const float dotSz = std::max(1.5f, 1.5f * dpiScale);
+            for (float gx = pad.x + step * 0.5f; gx < pad.x + pad.w - 4.0f; gx += step) {
+                for (float gy = pad.y + step * 0.5f; gy < pad.y + pad.h - 4.0f; gy += step) {
+                    pushQuad(gx, gy, gx + dotSz, gy + dotSz, -1, -1, -1, -1, 1.0f, 1.0f, 1.0f, 0.24f * op);
+                }
+            }
+
+            const float lblScale = std::max(1.0f, 1.25f * dpiScale);
+            const char* lbl = "TOUCHPAD";
+            const float lblW = static_cast<float>(std::strlen(lbl)) * kCellW * lblScale;
+            const float lblH = kGlyphH * lblScale;
+            pushText(lbl, pad.x + pad.w - lblW - 8.0f * dpiScale, pad.y + pad.h - lblH - 6.0f * dpiScale, lblScale, 1.0f, 1.0f, 1.0f, 0.45f * op);
+        }
+
+        // Active touch trails and finger dots
+        const float slotColors[2][3] = {
+            { 0.973f, 0.443f, 0.443f }, // #f87171
+            { 0.376f, 0.647f, 0.980f }, // #60a5fa
+        };
+        for (int i = 0; i < 2; ++i) {
+            const auto& tp = activeTouches_[i];
+            if (tp.psId < 0) continue;
+            const float r = slotColors[i][0], g = slotColors[i][1], b = slotColors[i][2];
+            for (size_t j = 1; j < tp.trail.size(); ++j) {
+                pushSegment(tp.trail[j - 1].first, tp.trail[j - 1].second, tp.trail[j].first, tp.trail[j].second, 2.0f * dpiScale, r, g, b, 0.85f);
+            }
+            pushCircle(tp.clientX, tp.clientY, 8.0f * dpiScale, 12, r, g, b, 0.92f);
+        }
+
+        // Tap ripples (240ms lifetime)
+        constexpr double kRippleLifeMs = 240.0;
+        std::vector<TouchRipple> alive;
+        alive.reserve(touchRipples_.size());
+        for (const auto& rip : touchRipples_) {
+            double ageMs = qpcDeltaMs(rip.startQpc, now);
+            if (ageMs <= kRippleLifeMs) {
+                float p = static_cast<float>(std::clamp(ageMs / kRippleLifeMs, 0.0, 1.0));
+                float radius = (8.0f + p * 26.0f) * dpiScale;
+                float alpha = 0.55f * (1.0f - p);
+                constexpr int kRingSegs = 20;
+                constexpr float kTwoPi = 6.28318530718f;
+                for (int s = 0; s < kRingSegs; ++s) {
+                    float a0 = kTwoPi * static_cast<float>(s) / static_cast<float>(kRingSegs);
+                    float a1 = kTwoPi * static_cast<float>(s + 1) / static_cast<float>(kRingSegs);
+                    pushSegment(
+                        rip.x + std::cos(a0) * radius, rip.y + std::sin(a0) * radius,
+                        rip.x + std::cos(a1) * radius, rip.y + std::sin(a1) * radius,
+                        1.25f * dpiScale, 0.973f, 0.443f, 0.443f, alpha
+                    );
+                }
+                alive.push_back(rip);
+            }
+        }
+        touchRipples_ = std::move(alive);
+    }
+
+    if (showMenu) {
+        const FloatRect pill = computeMenuPillRect(viewportW, viewportH);
+        pushQuad(pill.x, pill.y, pill.x + pill.w, pill.y + pill.h, -1, -1, -1, -1, 0.07f, 0.09f, 0.13f, 0.78f);
+        pushBorder(pill, std::max(1.0f, dpiScale), 1.0f, 1.0f, 1.0f, 0.42f);
+        const float textScale = std::max(1.0f, 1.5f * dpiScale);
+        const char* txt = "MENU";
+        const float tw = static_cast<float>(std::strlen(txt)) * kCellW * textScale;
+        const float th = kGlyphH * textScale;
+        pushText(txt, pill.x + (pill.w - tw) * 0.5f, pill.y + (pill.h - th) * 0.5f, textScale, 1.0f, 1.0f, 1.0f, 0.95f);
+    }
+
+    if (verts.empty()) {
+        return;
+    }
+
+    const size_t neededBytes = verts.size() * sizeof(HudVertex);
+    if (!hudVB_ || neededBytes > hudVBCapacity_) {
+        hudVBCapacity_ = std::max(neededBytes, size_t(32 * 1024));
+        D3D11_BUFFER_DESC desc = {};
+        desc.ByteWidth = static_cast<UINT>(hudVBCapacity_);
+        desc.Usage = D3D11_USAGE_DYNAMIC;
+        desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device_->CreateBuffer(&desc, nullptr, hudVB_.ReleaseAndGetAddressOf()))) {
+            return;
+        }
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(context_->Map(hudVB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, verts.data(), neededBytes);
+        context_->Unmap(hudVB_.Get(), 0);
+    }
+
+    UINT stride = sizeof(HudVertex);
+    UINT offset = 0;
+    context_->IASetInputLayout(hudLayout_.Get());
+    context_->IASetVertexBuffers(0, 1, hudVB_.GetAddressOf(), &stride, &offset);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(hudVS_.Get(), nullptr, 0);
+    context_->PSSetShader(hudPS_.Get(), nullptr, 0);
+    context_->PSSetShaderResources(0, 1, hudFontSrv_.GetAddressOf());
+    context_->PSSetSamplers(0, 1, hudSampler_.GetAddressOf());
+    float blendFactor[4] = { 0, 0, 0, 0 };
+    context_->OMSetBlendState(hudBlend_.Get(), blendFactor, 0xffffffff);
+    context_->Draw(static_cast<UINT>(verts.size()), 0);
+    context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    context_->PSSetShaderResources(0, 1, &nullSrv);
 }
 
 void D3D11Renderer::renderHudOverlay(uint32_t viewportW, uint32_t viewportH) {
@@ -1524,6 +1913,9 @@ void D3D11Renderer::presentThreadMain() {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = &D3D11Renderer::windowProcStatic;
     wc.hInstance = hInstance;
+    HICON appIcon = loadHostExeIcon();
+    wc.hIcon = appIcon;
+    wc.hIconSm = appIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = kWindowClassName;
@@ -1533,11 +1925,20 @@ void D3D11Renderer::presentThreadMain() {
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfoW(monitor, &mi);
 
+    const int defW = 1280;
+    const int defH = 720;
+    const int defX = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - defW) / 2;
+    const int defY = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - defH) / 2;
+    savedPlacement_.length = sizeof(WINDOWPLACEMENT);
+    savedPlacement_.showCmd = SW_SHOWNORMAL;
+    savedPlacement_.rcNormalPosition = { defX, defY, defX + defW, defY + defH };
+    hasSavedWindowedPlacement_ = true;
+
     const bool startFullscreen = fullscreen_.load();
-    int winX = startFullscreen ? mi.rcMonitor.left : CW_USEDEFAULT;
-    int winY = startFullscreen ? mi.rcMonitor.top : CW_USEDEFAULT;
-    int winW = startFullscreen ? (mi.rcMonitor.right - mi.rcMonitor.left) : 1280;
-    int winH = startFullscreen ? (mi.rcMonitor.bottom - mi.rcMonitor.top) : 720;
+    int winX = startFullscreen ? mi.rcMonitor.left : defX;
+    int winY = startFullscreen ? mi.rcMonitor.top : defY;
+    int winW = startFullscreen ? (mi.rcMonitor.right - mi.rcMonitor.left) : defW;
+    int winH = startFullscreen ? (mi.rcMonitor.bottom - mi.rcMonitor.top) : defH;
     DWORD style = startFullscreen ? WS_POPUP : WS_OVERLAPPEDWINDOW;
 
     std::wstring titleW = L"PeaSyo Native D3D11";
@@ -1588,6 +1989,8 @@ void D3D11Renderer::presentThreadMain() {
     UpdateWindow(hwnd_);
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
+    windowDpi_ = queryWindowDpi(hwnd_);
+    updateAndNotifyBounds();
 
     // Present initial black frame immediately
     {
@@ -1641,6 +2044,30 @@ void D3D11Renderer::presentThreadMain() {
             needsRedraw_.store(true);
         }
 
+        const int64_t loopNow = queryQpcNow();
+        if (touchButtonDown_ && touchButtonReleaseAtQpc_ > 0 && loopNow >= touchButtonReleaseAtQpc_) {
+            touchButtonDown_ = false;
+            touchButtonReleaseAtQpc_ = 0;
+            emitTouchState();
+        }
+
+        int64_t previewUntil = 0;
+        {
+            std::lock_guard<std::mutex> lock(touchpadCfgMutex_);
+            previewUntil = touchpadPreviewUntilQpc_;
+        }
+        const bool hasActiveTouch = (activeTouches_[0].psId >= 0 || activeTouches_[1].psId >= 0);
+        const bool hasRipples = !touchRipples_.empty();
+        const bool uiShouldBeVisible =
+            (!overlayOpen_.load() && loopNow < uiVisibleUntilQpc_) ||
+            (loopNow < uiVisibleUntilQpc_) ||
+            (loopNow < previewUntil) ||
+            hasActiveTouch ||
+            hasRipples;
+        if (hasRipples || (lastUiDrawnVisible_ && !uiShouldBeVisible)) {
+            needsRedraw_.store(true);
+        }
+
         bool isNew = hasNewFrame_.exchange(false);
         bool redraw = needsRedraw_.exchange(false);
         if (isNew || redraw) {
@@ -1654,7 +2081,8 @@ void D3D11Renderer::presentThreadMain() {
             continue;
         }
 
-        MsgWaitForMultipleObjectsEx(1, &frameReadyEvent_, 8, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        const DWORD waitMs = (hasRipples || touchButtonReleaseAtQpc_ > 0) ? 16u : 8u;
+        MsgWaitForMultipleObjectsEx(1, &frameReadyEvent_, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 
     if (waitableObject_) {
@@ -1663,6 +2091,10 @@ void D3D11Renderer::presentThreadMain() {
     }
     rtv_.Reset();
     swapChain_.Reset();
+    HWND ov = reinterpret_cast<HWND>(overlayHwnd_.exchange(0));
+    if (ov && IsWindow(ov)) {
+        SetWindowLongPtrW(ov, GWLP_HWNDPARENT, 0);
+    }
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -1695,6 +2127,10 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             }
             return 0;
 
+        case WM_MOVE:
+            updateAndNotifyBounds();
+            return 0;
+
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) {
                 uint32_t w = LOWORD(lParam);
@@ -1704,7 +2140,16 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                     pendingResizeH_.store(h);
                 }
             }
+            updateAndNotifyBounds();
             return 0;
+
+        case WM_DPICHANGED: {
+            windowDpi_ = static_cast<uint32_t>(std::max<WORD>(72, HIWORD(wParam)));
+            updateAndNotifyBounds();
+            needsRedraw_.store(true);
+            if (frameReadyEvent_) SetEvent(frameReadyEvent_);
+            return 0;
+        }
 
         case WM_ERASEBKGND:
             return 1;
@@ -1721,8 +2166,12 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if ((lParam & (1 << 30)) != 0) return 0; // ignore auto-repeat
-            if (wParam == VK_ESCAPE) {
-                if (callbacks_.onExitRequested) callbacks_.onExitRequested();
+            if (wParam == VK_ESCAPE || wParam == VK_F1) {
+                if (callbacks_.onMenuRequested) {
+                    callbacks_.onMenuRequested();
+                } else if (wParam == VK_ESCAPE && callbacks_.onExitRequested) {
+                    callbacks_.onExitRequested();
+                }
                 return 0;
             }
             if (wParam == VK_F3) {
@@ -1749,17 +2198,36 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_TOUCH: {
             UINT count = LOWORD(wParam);
             if (count > 0) {
+                const uint32_t vpW = std::max(1u, clientWidth_.load());
+                const uint32_t vpH = std::max(1u, clientHeight_.load());
+                const FloatRect menuRect = computeMenuPillRect(vpW, vpH);
+                const FloatRect padRect = computeTouchpadRect(vpW, vpH);
                 std::vector<TOUCHINPUT> inputs(count);
                 if (GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lParam), count, inputs.data(), sizeof(TOUCHINPUT))) {
                     for (const auto& ti : inputs) {
                         POINT pt = { ti.x / 100, ti.y / 100 };
                         ScreenToClient(hwnd, &pt);
+                        const float fx = static_cast<float>(pt.x);
+                        const float fy = static_cast<float>(pt.y);
                         if (ti.dwFlags & TOUCHEVENTF_DOWN) {
-                            handlePointerDown(ti.dwID, pt.x, pt.y, false);
+                            wakeTouchUi(3500.0);
+                            if (!overlayOpen_.load() && menuRect.contains(fx, fy)) {
+                                if (callbacks_.onMenuRequested) callbacks_.onMenuRequested();
+                                continue;
+                            }
+                            if (padRect.contains(fx, fy)) {
+                                handlePointerDown(ti.dwID, fx, fy, padRect);
+                            }
                         } else if (ti.dwFlags & TOUCHEVENTF_MOVE) {
-                            handlePointerMove(ti.dwID, pt.x, pt.y);
+                            bool tracked = (activeTouches_[0].psId >= 0 && activeTouches_[0].winId == ti.dwID) ||
+                                           (activeTouches_[1].psId >= 0 && activeTouches_[1].winId == ti.dwID);
+                            if (tracked) {
+                                handlePointerMove(ti.dwID, fx, fy, padRect);
+                            } else {
+                                wakeTouchUi(3500.0);
+                            }
                         } else if (ti.dwFlags & TOUCHEVENTF_UP) {
-                            handlePointerUp(ti.dwID);
+                            handlePointerUp(ti.dwID, fx, fy);
                         }
                     }
                     CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
@@ -1769,56 +2237,65 @@ LRESULT D3D11Renderer::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             break;
         }
 
-        case WM_LBUTTONDOWN:
-            mouseDown_ = true;
-            mouseDownQpc_ = queryQpcNow();
-            SetCapture(hwnd);
-            handlePointerDown(0xFFFFFFFFu, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false);
-            return 0;
-
-        case WM_MOUSEMOVE:
-            if (mouseDown_) {
-                handlePointerMove(0xFFFFFFFFu, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        case WM_LBUTTONDOWN: {
+            const float fx = static_cast<float>(GET_X_LPARAM(lParam));
+            const float fy = static_cast<float>(GET_Y_LPARAM(lParam));
+            const uint32_t vpW = std::max(1u, clientWidth_.load());
+            const uint32_t vpH = std::max(1u, clientHeight_.load());
+            const FloatRect menuRect = computeMenuPillRect(vpW, vpH);
+            const FloatRect padRect = computeTouchpadRect(vpW, vpH);
+            wakeTouchUi(3500.0);
+            if (!overlayOpen_.load() && menuRect.contains(fx, fy)) {
+                if (callbacks_.onMenuRequested) callbacks_.onMenuRequested();
+                return 0;
+            }
+            if (padRect.contains(fx, fy)) {
+                mouseDown_ = true;
+                mouseDownQpc_ = queryQpcNow();
+                SetCapture(hwnd);
+                handlePointerDown(0xFFFFFFFFu, fx, fy, padRect);
             }
             return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            const float fx = static_cast<float>(GET_X_LPARAM(lParam));
+            const float fy = static_cast<float>(GET_Y_LPARAM(lParam));
+            if (mouseDown_) {
+                const uint32_t vpW = std::max(1u, clientWidth_.load());
+                const uint32_t vpH = std::max(1u, clientHeight_.load());
+                handlePointerMove(0xFFFFFFFFu, fx, fy, computeTouchpadRect(vpW, vpH));
+            } else {
+                wakeTouchUi(3500.0);
+            }
+            return 0;
+        }
 
         case WM_LBUTTONUP:
             if (mouseDown_) {
                 mouseDown_ = false;
                 ReleaseCapture();
-                double holdMs = qpcDeltaMs(mouseDownQpc_, queryQpcNow());
-                handlePointerUp(0xFFFFFFFFu);
-                if (holdMs < 180.0 && callbacks_.onTouchStateChange) {
-                    // Brief click emits touchpad button tap
-                    TouchInputSnapshot tap;
-                    tap.touchIdNext = touchIdNext_;
-                    tap.touches[0] = activeTouches_[0].psId >= 0 ? ControllerTouch{activeTouches_[0].psId, activeTouches_[0].x, activeTouches_[0].y} : ControllerTouch{};
-                    tap.touches[1] = activeTouches_[1].psId >= 0 ? ControllerTouch{activeTouches_[1].psId, activeTouches_[1].x, activeTouches_[1].y} : ControllerTouch{};
-                    tap.buttonPressed = true;
-                    callbacks_.onTouchStateChange(tap);
-                    tap.buttonPressed = false;
-                    callbacks_.onTouchStateChange(tap);
-                }
+                const float fx = static_cast<float>(GET_X_LPARAM(lParam));
+                const float fy = static_cast<float>(GET_Y_LPARAM(lParam));
+                handlePointerUp(0xFFFFFFFFu, fx, fy);
             }
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-uint16_t D3D11Renderer::mapClientXToTouchpad(int x) const {
-    float w = static_cast<float>(std::max(1u, clientWidth_.load()));
-    float norm = std::clamp(static_cast<float>(x) / w, 0.0f, 1.0f);
+uint16_t D3D11Renderer::mapClientXToTouchpad(float x, const FloatRect& pad) const {
+    float norm = (pad.w > 1.0f) ? std::clamp((x - pad.x) / pad.w, 0.0f, 1.0f) : 0.0f;
     return static_cast<uint16_t>(std::lround(norm * 1919.0f));
 }
 
-uint16_t D3D11Renderer::mapClientYToTouchpad(int y) const {
-    float h = static_cast<float>(std::max(1u, clientHeight_.load()));
-    float norm = std::clamp(static_cast<float>(y) / h, 0.0f, 1.0f);
+uint16_t D3D11Renderer::mapClientYToTouchpad(float y, const FloatRect& pad) const {
+    float norm = (pad.h > 1.0f) ? std::clamp((y - pad.y) / pad.h, 0.0f, 1.0f) : 0.0f;
     float maxY = isPs5_ ? 1079.0f : 941.0f;
     return static_cast<uint16_t>(std::lround(norm * maxY));
 }
 
-void D3D11Renderer::handlePointerDown(DWORD id, int x, int y, bool) {
+void D3D11Renderer::handlePointerDown(DWORD id, float x, float y, const FloatRect& pad) {
     int slot = -1;
     for (int i = 0; i < 2; ++i) {
         if (activeTouches_[i].psId < 0) {
@@ -1828,32 +2305,71 @@ void D3D11Renderer::handlePointerDown(DWORD id, int x, int y, bool) {
     }
     if (slot < 0) return;
 
-    activeTouches_[slot].winId = id;
-    activeTouches_[slot].psId = touchIdNext_;
+    auto& tp = activeTouches_[slot];
+    tp.winId = id;
+    tp.psId = touchIdNext_;
     touchIdNext_ = static_cast<uint8_t>((touchIdNext_ + 1) & 0x7F);
-    activeTouches_[slot].x = mapClientXToTouchpad(x);
-    activeTouches_[slot].y = mapClientYToTouchpad(y);
+    tp.clientX = x;
+    tp.clientY = y;
+    tp.startClientX = x;
+    tp.startClientY = y;
+    tp.downQpc = queryQpcNow();
+    tp.trail.clear();
+    tp.trail.emplace_back(x, y);
+    tp.x = mapClientXToTouchpad(x, pad);
+    tp.y = mapClientYToTouchpad(y, pad);
+    needsRedraw_.store(true);
+    if (frameReadyEvent_) SetEvent(frameReadyEvent_);
     emitTouchState();
 }
 
-void D3D11Renderer::handlePointerMove(DWORD id, int x, int y) {
+void D3D11Renderer::handlePointerMove(DWORD id, float x, float y, const FloatRect& pad) {
     for (int i = 0; i < 2; ++i) {
-        if (activeTouches_[i].psId >= 0 && activeTouches_[i].winId == id) {
-            activeTouches_[i].x = mapClientXToTouchpad(x);
-            activeTouches_[i].y = mapClientYToTouchpad(y);
+        auto& tp = activeTouches_[i];
+        if (tp.psId >= 0 && tp.winId == id) {
+            tp.clientX = x;
+            tp.clientY = y;
+            if (tp.trail.empty() || std::hypot(tp.trail.back().first - x, tp.trail.back().second - y) > 1.5f) {
+                tp.trail.emplace_back(x, y);
+                if (tp.trail.size() > 56) {
+                    tp.trail.erase(tp.trail.begin());
+                }
+            }
+            tp.x = mapClientXToTouchpad(x, pad);
+            tp.y = mapClientYToTouchpad(y, pad);
+            wakeTouchUi(3500.0);
+            needsRedraw_.store(true);
+            if (frameReadyEvent_) SetEvent(frameReadyEvent_);
             emitTouchState();
             break;
         }
     }
 }
 
-void D3D11Renderer::handlePointerUp(DWORD id) {
+void D3D11Renderer::handlePointerUp(DWORD id, float x, float y) {
+    const float dpiScale = std::max(1.0f, static_cast<float>(windowDpi_) / 96.0f);
     for (int i = 0; i < 2; ++i) {
-        if (activeTouches_[i].psId >= 0 && activeTouches_[i].winId == id) {
-            activeTouches_[i].psId = -1;
-            activeTouches_[i].winId = 0;
-            activeTouches_[i].x = 0;
-            activeTouches_[i].y = 0;
+        auto& tp = activeTouches_[i];
+        if (tp.psId >= 0 && tp.winId == id) {
+            const int64_t now = queryQpcNow();
+            const double holdMs = qpcDeltaMs(tp.downQpc, now);
+            const float dist = std::hypot(x - tp.startClientX, y - tp.startClientY);
+            const bool isTap = (holdMs <= 220.0 && dist <= 16.0f * dpiScale);
+
+            tp.psId = -1;
+            tp.winId = 0;
+            tp.x = 0;
+            tp.y = 0;
+            tp.trail.clear();
+
+            if (isTap) {
+                touchRipples_.push_back({ x, y, now });
+                touchButtonDown_ = true;
+                touchButtonReleaseAtQpc_ = now + (queryQpcFreq() * 60LL) / 1000LL;
+            }
+            wakeTouchUi(3500.0);
+            needsRedraw_.store(true);
+            if (frameReadyEvent_) SetEvent(frameReadyEvent_);
             emitTouchState();
             break;
         }

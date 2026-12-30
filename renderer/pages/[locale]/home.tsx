@@ -28,6 +28,7 @@ import {
   ConsoleCacheItem,
   getStreamDisconnectCooldownRemainingSeconds,
   hasLoginCredential,
+  markStreamDisconnectCooldown,
   normalizeConsoleCacheItem,
   PENDING_STREAM_STORAGE_KEY,
   parseCachedConsoles,
@@ -107,8 +108,17 @@ function Home() {
 
     void initializeLoginState();
 
+    const onNativeStreamEnded = () => {
+      markStreamDisconnectCooldown();
+      setCooldownNow(Date.now());
+    };
+    const nativeEndedListener = Ipc.onRaw?.("native-stream-ended", onNativeStreamEnded);
+
     return () => {
       active = false;
+      if (nativeEndedListener) {
+        Ipc.removeListener("native-stream-ended", nativeEndedListener);
+      }
     };
   }, [setTheme]);
 
@@ -283,13 +293,24 @@ function Home() {
       JSON.stringify(pendingConfig)
     );
     const rendererMode = String(settings?.stream_renderer || "ffmpeg").trim().toLowerCase();
+    if (!isLinuxOrSteamOsRuntime() && rendererMode === "native" && isWindowsRuntime()) {
+      void Ipc.send("app", "startNativeStreamOverlay", {
+        pendingConfig,
+        locale,
+      }).catch((err: any) => {
+        addToast({
+          title: tCommon("Error") || "Error",
+          description: err?.message || String(err),
+          color: "danger",
+        });
+      });
+      return;
+    }
     const streamRoute = isLinuxOrSteamOsRuntime()
       ? "webStream"
-      : rendererMode === "native" && isWindowsRuntime()
-        ? "nativeStream"
-        : rendererMode === "webcodec"
-          ? "webStream"
-          : "stream";
+      : rendererMode === "webcodec"
+        ? "webStream"
+        : "stream";
     router.push(`/${locale}/${streamRoute}`);
   };
 

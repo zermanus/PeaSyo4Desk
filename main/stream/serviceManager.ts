@@ -117,6 +117,22 @@ export const StreamSessionManager = {
   getNativeCapabilities() {
     return getNativePlayerCapabilities();
   },
+  attachMainWindow(win: any) {
+    NativeD3d11StreamSessionService.attachMainWindow(win);
+  },
+  isNativeStreamActive() {
+    return activeMode === "native" && NativeD3d11StreamSessionService.isSessionActive();
+  },
+  startNativeStreamOverlay(data: any) {
+    activeMode = "native";
+    return NativeD3d11StreamSessionService.startOverlayWindow(data);
+  },
+  getPendingNativeStreamConfig() {
+    return NativeD3d11StreamSessionService.getPendingConfig();
+  },
+  setNativeOverlayState(opts: { visible?: boolean; clickThrough?: boolean; focus?: boolean }) {
+    NativeD3d11StreamSessionService.setOverlayState(opts || {});
+  },
   setNativeHudVisible(visible: boolean) {
     if (activeMode === "native") {
       NativeD3d11StreamSessionService.setHudVisible(visible);
@@ -125,6 +141,26 @@ export const StreamSessionManager = {
   setNativeMuted(muted: boolean) {
     if (activeMode === "native") {
       NativeD3d11StreamSessionService.setMuted(muted);
+    }
+  },
+  setNativeBrightness(percent: number) {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.setBrightness(percent);
+    }
+  },
+  setNativeTouchpadConfig(cfg: any) {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.setTouchpadConfig(cfg || {});
+    }
+  },
+  pressNativePsButton(longPress: boolean) {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.pressPsButton(!!longPress);
+    }
+  },
+  toggleNativeFullscreen() {
+    if (activeMode === "native") {
+      NativeD3d11StreamSessionService.toggleFullscreen();
     }
   },
   focusNativeWindow() {

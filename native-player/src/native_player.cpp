@@ -37,6 +37,9 @@ bool NativePlayer::start(const PlayerConfig& config, NativePlayerCallbacks callb
     renderCbs.onExitRequested = [this]() {
         emitEvent({ "exit", false, "" });
     };
+    renderCbs.onMenuRequested = [this]() {
+        emitEvent({ "menu_requested", true, "" });
+    };
     renderCbs.onHudToggled = [this](bool visible) {
         emitEvent({ "hud_toggled", visible, "" });
     };
@@ -47,6 +50,18 @@ bool NativePlayer::start(const PlayerConfig& config, NativePlayerCallbacks callb
     };
     renderCbs.onFullscreenToggled = [this](bool fs) {
         emitEvent({ "fullscreen_toggled", fs, "" });
+    };
+    renderCbs.onWindowBoundsChanged = [this](const WindowClientBounds& b) {
+        char buf[160] = {};
+        std::snprintf(
+            buf, sizeof(buf),
+            "%d,%d,%u,%u,%u,%d,%d,%d",
+            b.x, b.y, b.width, b.height, b.dpi,
+            b.minimized ? 1 : 0,
+            b.visible ? 1 : 0,
+            b.fullscreen ? 1 : 0
+        );
+        emitEvent({ "window_bounds", b.visible && !b.minimized, buf });
     };
     renderCbs.onFirstFramePresented = [this](const std::string& diag) {
         emitEvent({
@@ -182,6 +197,22 @@ void NativePlayer::setWindowVisible(bool visible) {
 
 void NativePlayer::focusWindow() {
     renderer_.focusWindow();
+}
+
+WindowClientBounds NativePlayer::getWindowBounds() const {
+    return renderer_.getWindowBounds();
+}
+
+bool NativePlayer::attachOverlayHwnd(uintptr_t overlayHwnd) {
+    return renderer_.attachOverlayHwnd(overlayHwnd);
+}
+
+void NativePlayer::setOverlayOpen(bool open) {
+    renderer_.setOverlayOpen(open);
+}
+
+void NativePlayer::setTouchpadConfig(const TouchpadOverlayConfig& config, uint32_t previewMs) {
+    renderer_.setTouchpadConfig(config, previewMs);
 }
 
 void NativePlayer::emitMergedControllerState() {

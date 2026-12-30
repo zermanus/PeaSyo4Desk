@@ -14,6 +14,7 @@ export type NativePlayerCapabilities = {
   hevcHdr: boolean;
   opusMft: boolean;
   tearingSupported: boolean;
+  hdrDisplaySupported: boolean;
   refreshRateHz: number;
   adapterName: string;
 };
@@ -112,6 +113,7 @@ export type NativePlayerStats = {
   packetLossRatio: number;
   bitrateMbps: number;
   tearingActive: boolean;
+  hdrOutputActive: boolean;
   hwDecodeActive: boolean;
   codecName: string;
   width: number;
@@ -165,6 +167,7 @@ const UNAVAILABLE_CAPS: NativePlayerCapabilities = {
   hevcHdr: false,
   opusMft: false,
   tearingSupported: false,
+  hdrDisplaySupported: false,
   refreshRateHz: 60,
   adapterName: "",
 };
@@ -240,6 +243,7 @@ export const getNativePlayerCapabilities = (): NativePlayerCapabilities => {
       hevcHdr: !!caps?.hevcHdr,
       opusMft: !!caps?.opusMft,
       tearingSupported: !!caps?.tearingSupported,
+      hdrDisplaySupported: !!caps?.hdrDisplaySupported,
       refreshRateHz: Number(caps?.refreshRateHz) || 60,
       adapterName: String(caps?.adapterName || ""),
     };

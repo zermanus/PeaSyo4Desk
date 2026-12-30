@@ -226,6 +226,7 @@ napi_value fnGetCapabilities(napi_env env, napi_callback_info) {
     setPropBool(env, obj, "hevcHdr", caps.hevcHdr);
     setPropBool(env, obj, "opusMft", caps.opusMft);
     setPropBool(env, obj, "tearingSupported", caps.tearingSupported);
+    setPropBool(env, obj, "hdrDisplaySupported", caps.hdrDisplaySupported);
     setPropUint32(env, obj, "refreshRateHz", caps.refreshRateHz);
     setPropString(env, obj, "adapterName", caps.adapterName);
     return obj;
@@ -668,6 +669,7 @@ napi_value fnGetStats(napi_env env, napi_callback_info info) {
     setPropDouble(env, obj, "packetLossRatio", st.packetLossRatio);
     setPropDouble(env, obj, "bitrateMbps", st.bitrateMbps);
     setPropBool(env, obj, "tearingActive", st.tearingActive);
+    setPropBool(env, obj, "hdrOutputActive", st.hdrOutputActive);
     setPropBool(env, obj, "hwDecodeActive", st.hwDecodeActive);
     setPropString(env, obj, "codecName", st.codecName);
     setPropUint32(env, obj, "width", st.width);

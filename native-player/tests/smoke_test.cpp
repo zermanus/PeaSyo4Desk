@@ -34,6 +34,7 @@ int main() {
         d3d.ok,
         "adapter=" + d3d.adapterName +
             " tearing=" + (d3d.tearingSupported ? "YES" : "NO") +
+            " hdrDisplay=" + (d3d.hdrDisplaySupported ? "YES" : "NO") +
             " refresh=" + std::to_string(d3d.refreshRateHz) + "Hz"
     );
 
@@ -46,6 +47,11 @@ int main() {
     std::string renderDetail;
     bool renderOk = D3D11Renderer::testNv12RenderReadback(renderDetail);
     report("D3D11 NV12 GPU Render & Pixel Readback", renderOk, renderDetail);
+
+    // 2c. End-to-end GPU P010 HDR10 PQ passthrough render + 10-bit pixel readback
+    std::string p010Detail;
+    bool p010Ok = D3D11Renderer::testP010HdrRenderReadback(p010Detail);
+    report("D3D11 P010 HDR10 GPU Render & Pixel Readback", p010Ok, p010Detail);
 
     // 3. Media Foundation video decoder probe + H.264 init
     auto vidCaps = MfVideoDecoder::probeCapabilities();

@@ -165,6 +165,7 @@ struct PlayerCapabilities {
     bool hevcHdr = false;
     bool opusMft = false;
     bool tearingSupported = false;
+    bool hdrDisplaySupported = false;
     uint32_t refreshRateHz = 60;
     std::string adapterName;
 };
@@ -192,6 +193,7 @@ struct NativeStatsSnapshot {
     double packetLossRatio = 0.0;
     double bitrateMbps = 0.0;
     bool tearingActive = false;
+    bool hdrOutputActive = false;
     bool hwDecodeActive = false;
     std::string codecName;
     uint32_t width = 0;

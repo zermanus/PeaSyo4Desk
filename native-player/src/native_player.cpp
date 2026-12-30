@@ -20,6 +20,7 @@ PlayerCapabilities NativePlayer::getCapabilities() {
     caps.hevcHdr = vid.hevcHdr;
     caps.opusMft = opus;
     caps.tearingSupported = d3d.tearingSupported;
+    caps.hdrDisplaySupported = d3d.hdrDisplaySupported;
     caps.refreshRateHz = d3d.refreshRateHz;
     caps.adapterName = d3d.adapterName;
     return caps;
@@ -259,6 +260,7 @@ NativeStatsSnapshot NativePlayer::getStats() const {
         st.bitrateMbps = netStats_.measuredBitrateMbps;
     }
     st.tearingActive = renderer_.isTearingActive();
+    st.hdrOutputActive = renderer_.isHdrOutputActive();
     st.hwDecodeActive = videoDecoder_.isHardwareAccelerated();
     st.codecName = videoCodecToName(config_.video.codec);
     st.width = config_.video.width;

@@ -21,6 +21,7 @@ namespace peasyo::native {
 struct D3D11ProbeInfo {
     bool ok = false;
     bool tearingSupported = false;
+    bool hdrDisplaySupported = false;
     uint32_t refreshRateHz = 60;
     std::string adapterName;
 };
@@ -61,6 +62,9 @@ public:
     // End-to-end headless GPU NV12 render + staging pixel readback verification
     static bool testNv12RenderReadback(std::string& detailOut);
 
+    // End-to-end headless GPU P010 HDR10 PQ passthrough render + 10-bit pixel readback verification
+    static bool testP010HdrRenderReadback(std::string& detailOut);
+
     bool initDevice(const VideoStreamConfig& config, std::string& errorOut);
     bool start(const VideoStreamConfig& config, D3D11RendererCallbacks callbacks, std::string& errorOut);
     void stop();
@@ -71,6 +75,7 @@ public:
     std::mutex& getContextMutex() { return contextMutex_; }
     bool isTearingSupported() const { return tearingSupported_; }
     bool isTearingActive() const { return allowTearing_.load() && tearingSupported_; }
+    bool isHdrOutputActive() const { return hdrOutputActive_.load(); }
     uint32_t getRefreshRateHz() const { return refreshRateHz_; }
     HWND getHwnd() const { return hwnd_; }
 
@@ -228,12 +233,15 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> videoVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> nv12PS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> p010PS_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> p010HdrPS_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> nv12HdrPS_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linearSampler_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizerState_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> videoCB_;
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> hudVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> hudPS_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> hudHdrPS_;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> hudLayout_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> hudFontTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> hudFontSrv_;
@@ -287,6 +295,8 @@ private:
     VideoStreamConfig config_;
     D3D11RendererCallbacks callbacks_;
     bool tearingSupported_ = false;
+    DXGI_FORMAT swapChainFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
+    std::atomic<bool> hdrOutputActive_{false};
     uint32_t refreshRateHz_ = 60;
     std::string adapterName_;
 

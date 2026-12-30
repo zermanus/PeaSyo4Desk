@@ -485,6 +485,7 @@ const logNativeStatsSnapshot = (
     lossPct: roundMetric(packetLossRatio * 100, 2),
     hw: !!nativeStats.hwDecodeActive,
     vrr: !!nativeStats.tearingActive,
+    hdr: !!nativeStats.hdrOutputActive,
     xinput: !!nativeStats.xinputConnected,
   });
 };

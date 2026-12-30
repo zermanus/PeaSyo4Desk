@@ -267,6 +267,169 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 )";
 
+const char* kP010HdrPS = R"(
+cbuffer VideoCB : register(b0) {
+    float2 uvScale;
+    float2 uvOffset;
+    float2 posScale;
+    float brightness;
+    float pad;
+};
+
+Texture2D<float> texY : register(t0);
+Texture2D<float2> texUV : register(t1);
+SamplerState sampLinear : register(s0);
+
+float3 pqToLinear(float3 value) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float3 powered = pow(max(value, 0.0), 1.0 / m2);
+    float3 num = max(powered - c1, 0.0);
+    float3 den = max(c2 - c3 * powered, 1e-6);
+    return pow(num / den, 1.0 / m1);
+}
+
+float3 linearToPq(float3 value) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float3 lm1 = pow(saturate(value), m1);
+    float3 num = c1 + c2 * lm1;
+    float3 den = 1.0 + c3 * lm1;
+    return pow(num / den, m2);
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float2 clampedUv = clamp(uv, uvOffset, uvOffset + uvScale);
+    float yNorm = texY.Sample(sampLinear, clampedUv);
+    float2 uvNorm = texUV.Sample(sampLinear, clampedUv);
+
+    float y10 = yNorm * 65535.0 / 64.0;
+    float u10 = uvNorm.x * 65535.0 / 64.0;
+    float v10 = uvNorm.y * 65535.0 / 64.0;
+
+    float y = saturate((y10 - 64.0) / 876.0);
+    float cb = clamp((u10 - 512.0) / 896.0, -0.5, 0.5);
+    float cr = clamp((v10 - 512.0) / 896.0, -0.5, 0.5);
+
+    // BT.2020 limited-range YCbCr -> ST.2084 PQ RGB (native HDR10 passthrough)
+    float3 pqRgb = saturate(float3(
+        y + 1.4746 * cr,
+        y - 0.164553 * cb - 0.571353 * cr,
+        y + 1.8814 * cb
+    ));
+
+    if (abs(brightness - 1.0) <= 0.001) {
+        return float4(pqRgb, 1.0);
+    }
+    return float4(linearToPq(pqToLinear(pqRgb) * max(brightness, 0.0)), 1.0);
+}
+)";
+
+const char* kNv12HdrPS = R"(
+cbuffer VideoCB : register(b0) {
+    float2 uvScale;
+    float2 uvOffset;
+    float2 posScale;
+    float brightness;
+    float pad;
+};
+
+Texture2D<float> texY : register(t0);
+Texture2D<float2> texUV : register(t1);
+SamplerState sampLinear : register(s0);
+
+float3 srgbToLinear(float3 value) {
+    float3 lo = value / 12.92;
+    float3 hi = pow(max((value + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(lo, hi, step(0.04045, value));
+}
+
+float3 bt709ToBt2020(float3 c) {
+    return float3(
+        0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
+        0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,
+        0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b
+    );
+}
+
+float3 linearToPq(float3 value) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float3 lm1 = pow(saturate(value), m1);
+    return pow((c1 + c2 * lm1) / (1.0 + c3 * lm1), m2);
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
+    float2 clampedUv = clamp(uv, uvOffset, uvOffset + uvScale);
+    float y = texY.Sample(sampLinear, clampedUv);
+    float2 c = texUV.Sample(sampLinear, clampedUv) - float2(0.5, 0.5);
+
+    float yl = max(y - 0.062745098, 0.0) * 1.16438356;
+    float3 rgb;
+    rgb.r = yl + 1.79274107 * c.y;
+    rgb.g = yl - 0.21324861 * c.x - 0.53290933 * c.y;
+    rgb.b = yl + 2.11240179 * c.x;
+
+    float3 linear709 = srgbToLinear(saturate(rgb * brightness));
+    float3 linear2020 = saturate(bt709ToBt2020(linear709)) * (203.0 / 10000.0);
+    return float4(linearToPq(linear2020), 1.0);
+}
+)";
+
+const char* kHudHdrPS = R"(
+Texture2D<float> fontTex : register(t0);
+SamplerState fontSamp : register(s0);
+
+struct PSIn {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+float3 srgbToLinear(float3 value) {
+    float3 lo = value / 12.92;
+    float3 hi = pow(max((value + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(lo, hi, step(0.04045, value));
+}
+
+float3 bt709ToBt2020(float3 c) {
+    return float3(
+        0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
+        0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,
+        0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b
+    );
+}
+
+float3 linearToPq(float3 value) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float3 lm1 = pow(saturate(value), m1);
+    return pow((c1 + c2 * lm1) / (1.0 + c3 * lm1), m2);
+}
+
+float4 main(PSIn p) : SV_TARGET {
+    float alpha = (p.uv.x < 0.0) ? p.color.a : (p.color.a * fontTex.Sample(fontSamp, p.uv));
+    float3 linear2020 = saturate(bt709ToBt2020(srgbToLinear(saturate(p.color.rgb)))) * (203.0 / 10000.0);
+    return float4(linearToPq(linear2020), alpha);
+}
+)";
+
 const char* kHudVS = R"(
 struct VSIn {
     float2 pos : POSITION;
@@ -329,6 +492,55 @@ uint32_t queryMonitorRefreshRate(HMONITOR monitor) {
         }
     }
     return 60;
+}
+
+bool queryMonitorHdrEnabled(HMONITOR targetMonitor, DXGI_OUTPUT_DESC1* outDesc = nullptr) {
+    ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+        return false;
+    }
+
+    bool foundMatch = false;
+    bool hdrEnabled = false;
+    DXGI_OUTPUT_DESC1 firstDesc = {};
+    bool hasFirst = false;
+
+    for (UINT a = 0; ; ++a) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(a, adapter.GetAddressOf()))) {
+            break;
+        }
+        for (UINT o = 0; ; ++o) {
+            ComPtr<IDXGIOutput> output;
+            if (FAILED(adapter->EnumOutputs(o, output.GetAddressOf()))) {
+                break;
+            }
+            ComPtr<IDXGIOutput6> output6;
+            if (FAILED(output.As(&output6))) {
+                continue;
+            }
+            DXGI_OUTPUT_DESC1 desc1 = {};
+            if (FAILED(output6->GetDesc1(&desc1))) {
+                continue;
+            }
+            if (!hasFirst) {
+                firstDesc = desc1;
+                hasFirst = true;
+            }
+            if (targetMonitor && desc1.Monitor == targetMonitor) {
+                foundMatch = true;
+                hdrEnabled = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                if (outDesc) *outDesc = desc1;
+                return hdrEnabled;
+            }
+        }
+    }
+
+    if (!foundMatch && hasFirst) {
+        hdrEnabled = (firstDesc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        if (outDesc) *outDesc = firstDesc;
+    }
+    return hdrEnabled;
 }
 
 uint32_t queryWindowDpi(HWND hwnd) {
@@ -437,6 +649,7 @@ D3D11ProbeInfo D3D11Renderer::probeCapabilities() {
 
     HMONITOR monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     info.refreshRateHz = queryMonitorRefreshRate(monitor);
+    info.hdrDisplaySupported = queryMonitorHdrEnabled(monitor, nullptr);
 
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -479,9 +692,205 @@ bool D3D11Renderer::testShaderCompilation(std::string& errorOut) {
     if (FAILED(compileHlsl(kVideoVS, "main", "vs_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kNv12PS, "main", "ps_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kP010PS, "main", "ps_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
+    if (FAILED(compileHlsl(kP010HdrPS, "main", "ps_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
+    if (FAILED(compileHlsl(kNv12HdrPS, "main", "ps_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kHudVS, "main", "vs_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kHudPS, "main", "ps_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
+    if (FAILED(compileHlsl(kHudHdrPS, "main", "ps_5_0", blob.ReleaseAndGetAddressOf(), errorOut))) return false;
     return true;
+}
+
+bool D3D11Renderer::testP010HdrRenderReadback(std::string& detailOut) {
+    D3D11Renderer r;
+    VideoStreamConfig cfg;
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.fps = 60;
+    cfg.codec = VideoCodec::H265_HDR;
+    if (!r.initDevice(cfg, detailOut)) {
+        return false;
+    }
+
+    constexpr uint32_t kW = 64;
+    constexpr uint32_t kH = 64;
+    constexpr size_t kYElems = kW * kH;
+    constexpr size_t kUvElems = kW * (kH / 2);
+
+    std::vector<uint16_t> slice0(kYElems + kUvElems, 0);
+    std::vector<uint16_t> slice1(kYElems + kUvElems, 0);
+    std::fill_n(slice1.data(), kYElems, static_cast<uint16_t>(502u << 6));
+    for (size_t i = 0; i < kUvElems; i += 2) {
+        slice1[kYElems + i] = static_cast<uint16_t>(333u << 6);
+        slice1[kYElems + i + 1] = static_cast<uint16_t>(691u << 6);
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc = {};
+    srcDesc.Width = kW;
+    srcDesc.Height = kH;
+    srcDesc.MipLevels = 1;
+    srcDesc.ArraySize = 2;
+    srcDesc.Format = DXGI_FORMAT_P010;
+    srcDesc.SampleDesc.Count = 1;
+    srcDesc.Usage = D3D11_USAGE_DEFAULT;
+    srcDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initData[2] = {};
+    initData[0].pSysMem = slice0.data();
+    initData[0].SysMemPitch = kW * sizeof(uint16_t);
+    initData[1].pSysMem = slice1.data();
+    initData[1].SysMemPitch = kW * sizeof(uint16_t);
+
+    ComPtr<ID3D11Texture2D> srcTex;
+    HRESULT hr = r.device_->CreateTexture2D(&srcDesc, initData, srcTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(P010 array) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    if (!r.submitDecodedGpuFrame(srcTex.Get(), 1, kW, kH, kW, kH, 0, 0, DXGI_FORMAT_P010, 0, 0, 0)) {
+        detailOut = "submitDecodedGpuFrame(P010) returned false";
+        r.shutdown();
+        return false;
+    }
+
+    int slotIdx = r.latestSlot_.load();
+    if (slotIdx < 0 || !r.slots_[slotIdx].srvY || !r.slots_[slotIdx].srvUV) {
+        detailOut = "Submitted P010 slot missing SRVs";
+        r.shutdown();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC rtDesc = {};
+    rtDesc.Width = kW;
+    rtDesc.Height = kH;
+    rtDesc.MipLevels = 1;
+    rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> rtTex;
+    hr = r.device_->CreateTexture2D(&rtDesc, nullptr, rtTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(HDR10 RT) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    ComPtr<ID3D11RenderTargetView> rtView;
+    hr = r.device_->CreateRenderTargetView(rtTex.Get(), nullptr, rtView.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateRenderTargetView(HDR10) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stageDesc = rtDesc;
+    stageDesc.Usage = D3D11_USAGE_STAGING;
+    stageDesc.BindFlags = 0;
+    stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ComPtr<ID3D11Texture2D> stageTex;
+    hr = r.device_->CreateTexture2D(&stageDesc, nullptr, stageTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(HDR10 staging) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    VideoConstantBuffer cb = {};
+    cb.uvScale[0] = 1.0f;
+    cb.uvScale[1] = 1.0f;
+    cb.uvOffset[0] = 0.0f;
+    cb.uvOffset[1] = 0.0f;
+    cb.posScale[0] = 0.5f;
+    cb.posScale[1] = 1.0f;
+    cb.brightness = 1.0f;
+
+    uint32_t centerPacked = 0;
+    uint32_t barPacked = 0;
+    bool mappedOk = false;
+
+    {
+        std::lock_guard<std::mutex> ctxLock(r.contextMutex_);
+        D3D11_MAPPED_SUBRESOURCE cbMap = {};
+        if (SUCCEEDED(r.context_->Map(r.videoCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap))) {
+            std::memcpy(cbMap.pData, &cb, sizeof(cb));
+            r.context_->Unmap(r.videoCB_.Get(), 0);
+        } else {
+            detailOut = "Map(videoCB) failed";
+            r.shutdown();
+            return false;
+        }
+
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        ID3D11RenderTargetView* rtvPtr = rtView.Get();
+        r.context_->OMSetRenderTargets(1, &rtvPtr, nullptr);
+        r.context_->ClearRenderTargetView(rtvPtr, black);
+
+        D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f };
+        r.context_->RSSetViewports(1, &vp);
+        r.context_->RSSetState(r.rasterizerState_.Get());
+
+        r.context_->IASetInputLayout(nullptr);
+        r.context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        r.context_->VSSetShader(r.videoVS_.Get(), nullptr, 0);
+        r.context_->VSSetConstantBuffers(0, 1, r.videoCB_.GetAddressOf());
+        r.context_->PSSetShader(r.p010HdrPS_.Get(), nullptr, 0);
+        r.context_->PSSetConstantBuffers(0, 1, r.videoCB_.GetAddressOf());
+        ID3D11ShaderResourceView* srvs[2] = { r.slots_[slotIdx].srvY.Get(), r.slots_[slotIdx].srvUV.Get() };
+        r.context_->PSSetShaderResources(0, 2, srvs);
+        r.context_->PSSetSamplers(0, 1, r.linearSampler_.GetAddressOf());
+        r.context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        r.context_->Draw(6, 0);
+
+        ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+        r.context_->PSSetShaderResources(0, 2, nullSrvs);
+        r.context_->OMSetRenderTargets(0, nullptr, nullptr);
+
+        r.context_->CopyResource(stageTex.Get(), rtTex.Get());
+
+        D3D11_MAPPED_SUBRESOURCE readMap = {};
+        hr = r.context_->Map(stageTex.Get(), 0, D3D11_MAP_READ, 0, &readMap);
+        if (SUCCEEDED(hr) && readMap.pData) {
+            const uint8_t* base = static_cast<const uint8_t*>(readMap.pData);
+            const uint32_t* row32 = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(32) * readMap.RowPitch);
+            centerPacked = row32[32];
+            barPacked = row32[4];
+            r.context_->Unmap(stageTex.Get(), 0);
+            mappedOk = true;
+        }
+    }
+
+    r.shutdown();
+
+    if (!mappedOk) {
+        detailOut = formatHr("Map(HDR10 staging) failed", hr);
+        return false;
+    }
+
+    const uint32_t cr = centerPacked & 0x3FFu;
+    const uint32_t cg = (centerPacked >> 10) & 0x3FFu;
+    const uint32_t cbVal = (centerPacked >> 20) & 0x3FFu;
+    const uint32_t ca = (centerPacked >> 30) & 0x3u;
+    const uint32_t br = barPacked & 0x3FFu;
+    const uint32_t bg = (barPacked >> 10) & 0x3FFu;
+    const uint32_t bb = (barPacked >> 20) & 0x3FFu;
+    const uint32_t ba = (barPacked >> 30) & 0x3u;
+
+    char buf[160] = {};
+    std::snprintf(
+        buf, sizeof(buf),
+        "center10=(%u,%u,%u,%u) letterbox10=(%u,%u,%u,%u)",
+        cr, cg, cbVal, ca, br, bg, bb, ba
+    );
+    detailOut = buf;
+
+    const bool centerOk = (cr >= 795 && cr <= 830 && cg >= 415 && cg <= 442 && cbVal >= 115 && cbVal <= 140 && ca == 3);
+    const bool barOk = (br == 0 && bg == 0 && bb == 0 && ba == 3);
+    return centerOk && barOk;
 }
 
 bool D3D11Renderer::testNv12RenderReadback(std::string& detailOut) {
@@ -754,10 +1163,12 @@ bool D3D11Renderer::initDevice(const VideoStreamConfig& config, std::string& err
 }
 
 bool D3D11Renderer::compileShaders(std::string& errorOut) {
-    ComPtr<ID3DBlob> vsBlob, nv12Blob, p010Blob;
+    ComPtr<ID3DBlob> vsBlob, nv12Blob, p010Blob, p010HdrBlob, nv12HdrBlob;
     if (FAILED(compileHlsl(kVideoVS, "main", "vs_5_0", vsBlob.GetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kNv12PS, "main", "ps_5_0", nv12Blob.GetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kP010PS, "main", "ps_5_0", p010Blob.GetAddressOf(), errorOut))) return false;
+    if (FAILED(compileHlsl(kP010HdrPS, "main", "ps_5_0", p010HdrBlob.GetAddressOf(), errorOut))) return false;
+    if (FAILED(compileHlsl(kNv12HdrPS, "main", "ps_5_0", nv12HdrBlob.GetAddressOf(), errorOut))) return false;
 
     HRESULT hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, videoVS_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) { errorOut = formatHr("CreateVertexShader(video) failed", hr); return false; }
@@ -767,6 +1178,12 @@ bool D3D11Renderer::compileShaders(std::string& errorOut) {
 
     hr = device_->CreatePixelShader(p010Blob->GetBufferPointer(), p010Blob->GetBufferSize(), nullptr, p010PS_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) { errorOut = formatHr("CreatePixelShader(p010) failed", hr); return false; }
+
+    hr = device_->CreatePixelShader(p010HdrBlob->GetBufferPointer(), p010HdrBlob->GetBufferSize(), nullptr, p010HdrPS_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) { errorOut = formatHr("CreatePixelShader(p010Hdr) failed", hr); return false; }
+
+    hr = device_->CreatePixelShader(nv12HdrBlob->GetBufferPointer(), nv12HdrBlob->GetBufferSize(), nullptr, nv12HdrPS_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) { errorOut = formatHr("CreatePixelShader(nv12Hdr) failed", hr); return false; }
 
     D3D11_SAMPLER_DESC sampDesc = {};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -797,15 +1214,19 @@ bool D3D11Renderer::compileShaders(std::string& errorOut) {
 }
 
 bool D3D11Renderer::createHudResources(std::string& errorOut) {
-    ComPtr<ID3DBlob> vsBlob, psBlob;
+    ComPtr<ID3DBlob> vsBlob, psBlob, psHdrBlob;
     if (FAILED(compileHlsl(kHudVS, "main", "vs_5_0", vsBlob.GetAddressOf(), errorOut))) return false;
     if (FAILED(compileHlsl(kHudPS, "main", "ps_5_0", psBlob.GetAddressOf(), errorOut))) return false;
+    if (FAILED(compileHlsl(kHudHdrPS, "main", "ps_5_0", psHdrBlob.GetAddressOf(), errorOut))) return false;
 
     HRESULT hr = device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, hudVS_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) { errorOut = formatHr("CreateVertexShader(hud) failed", hr); return false; }
 
     hr = device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, hudPS_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) { errorOut = formatHr("CreatePixelShader(hud) failed", hr); return false; }
+
+    hr = device_->CreatePixelShader(psHdrBlob->GetBufferPointer(), psHdrBlob->GetBufferSize(), nullptr, hudHdrPS_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) { errorOut = formatHr("CreatePixelShader(hudHdr) failed", hr); return false; }
 
     D3D11_INPUT_ELEMENT_DESC elems[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, offsetof(HudVertex, x), D3D11_INPUT_PER_VERTEX_DATA, 0 },
@@ -1076,42 +1497,90 @@ bool D3D11Renderer::submitCpuNv12Frame(
 }
 
 bool D3D11Renderer::createSwapChainForWindow(HWND hwnd, uint32_t width, uint32_t height, std::string& errorOut) {
-    DXGI_SWAP_CHAIN_DESC1 scDesc = {};
-    scDesc.Width = std::max(1u, width);
-    scDesc.Height = std::max(1u, height);
-    scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scDesc.Stereo = FALSE;
-    scDesc.SampleDesc.Count = 1;
-    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 2;
-    scDesc.Scaling = DXGI_SCALING_STRETCH;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    scDesc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-                   (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+    hdrOutputActive_.store(false);
+    swapChainFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    ComPtr<IDXGISwapChain1> sc1;
-    HRESULT hr = dxgiFactory_->CreateSwapChainForHwnd(
-        device_.Get(),
-        hwnd,
-        &scDesc,
-        nullptr,
-        nullptr,
-        sc1.GetAddressOf()
-    );
-    if (FAILED(hr)) {
-        errorOut = formatHr("CreateSwapChainForHwnd failed", hr);
-        return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    DXGI_OUTPUT_DESC1 outDesc = {};
+    const bool monitorHdr = queryMonitorHdrEnabled(mon, &outDesc);
+    const bool wantHdr10 = (config_.codec == VideoCodec::H265_HDR && monitorHdr);
+
+    auto tryCreate = [&](DXGI_FORMAT fmt, ComPtr<IDXGISwapChain3>& outSc3, HRESULT& outHr) -> bool {
+        DXGI_SWAP_CHAIN_DESC1 scDesc = {};
+        scDesc.Width = std::max(1u, width);
+        scDesc.Height = std::max(1u, height);
+        scDesc.Format = fmt;
+        scDesc.Stereo = FALSE;
+        scDesc.SampleDesc.Count = 1;
+        scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scDesc.BufferCount = 2;
+        scDesc.Scaling = DXGI_SCALING_STRETCH;
+        scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        scDesc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                       (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+
+        ComPtr<IDXGISwapChain1> sc1;
+        outHr = dxgiFactory_->CreateSwapChainForHwnd(
+            device_.Get(),
+            hwnd,
+            &scDesc,
+            nullptr,
+            nullptr,
+            sc1.GetAddressOf()
+        );
+        if (FAILED(outHr)) {
+            return false;
+        }
+        outHr = sc1.As(&outSc3);
+        return SUCCEEDED(outHr);
+    };
+
+    HRESULT hr = E_FAIL;
+    if (wantHdr10) {
+        ComPtr<IDXGISwapChain3> sc3Hdr;
+        if (tryCreate(DXGI_FORMAT_R10G10B10A2_UNORM, sc3Hdr, hr)) {
+            UINT colorSupport = 0;
+            const DXGI_COLOR_SPACE_TYPE cs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            if (SUCCEEDED(sc3Hdr->CheckColorSpaceSupport(cs, &colorSupport)) &&
+                (colorSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0 &&
+                SUCCEEDED(sc3Hdr->SetColorSpace1(cs))) {
+                swapChain_ = sc3Hdr;
+                swapChainFormat_ = DXGI_FORMAT_R10G10B10A2_UNORM;
+                hdrOutputActive_.store(true);
+
+                ComPtr<IDXGISwapChain4> sc4;
+                if (SUCCEEDED(swapChain_.As(&sc4))) {
+                    DXGI_HDR_METADATA_HDR10 meta = {};
+                    // Standard BT.2020 primaries & D65 white point (0.00002 units)
+                    meta.RedPrimary[0] = 35400;   meta.RedPrimary[1] = 14600;
+                    meta.GreenPrimary[0] = 8500;  meta.GreenPrimary[1] = 39850;
+                    meta.BluePrimary[0] = 6550;   meta.BluePrimary[1] = 2300;
+                    meta.WhitePoint[0] = 15635;   meta.WhitePoint[1] = 16450;
+                    float maxLum = (outDesc.MaxLuminance >= 100.0f && outDesc.MaxLuminance <= 10000.0f)
+                        ? outDesc.MaxLuminance : 1000.0f;
+                    meta.MaxMasteringLuminance = static_cast<UINT>(maxLum);
+                    meta.MinMasteringLuminance = 50; // 0.005 nit in 0.0001-nit units
+                    meta.MaxContentLightLevel = static_cast<UINT16>(std::min<float>(maxLum, 1000.0f));
+                    meta.MaxFrameAverageLightLevel = 400;
+                    sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
+                }
+            }
+        }
+    }
+
+    if (!swapChain_) {
+        ComPtr<IDXGISwapChain3> sc3Sdr;
+        if (!tryCreate(DXGI_FORMAT_R8G8B8A8_UNORM, sc3Sdr, hr)) {
+            errorOut = formatHr("CreateSwapChainForHwnd failed", hr);
+            return false;
+        }
+        swapChain_ = sc3Sdr;
+        swapChainFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
+        hdrOutputActive_.store(false);
     }
 
     dxgiFactory_->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-    hr = sc1.As(&swapChain_);
-    if (FAILED(hr)) {
-        errorOut = formatHr("QueryInterface(IDXGISwapChain3) failed", hr);
-        return false;
-    }
-
     swapChain_->SetMaximumFrameLatency(1);
     waitableObject_ = swapChain_->GetFrameLatencyWaitableObject();
 
@@ -1139,7 +1608,7 @@ void D3D11Renderer::resizeSwapChain(uint32_t width, uint32_t height) {
 
     UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
                  (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
-    HRESULT hr = swapChain_->ResizeBuffers(2, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, flags);
+    HRESULT hr = swapChain_->ResizeBuffers(2, width, height, swapChainFormat_, flags);
     if (SUCCEEDED(hr)) {
         createBackBufferRtv();
         clientWidth_.store(width);
@@ -1405,7 +1874,11 @@ void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context_->VSSetShader(videoVS_.Get(), nullptr, 0);
         context_->VSSetConstantBuffers(0, 1, videoCB_.GetAddressOf());
-        context_->PSSetShader(fmt == DXGI_FORMAT_P010 ? p010PS_.Get() : nv12PS_.Get(), nullptr, 0);
+        const bool hdrOut = hdrOutputActive_.load();
+        ID3D11PixelShader* activeVideoPs = hdrOut
+            ? (fmt == DXGI_FORMAT_P010 ? p010HdrPS_.Get() : nv12HdrPS_.Get())
+            : (fmt == DXGI_FORMAT_P010 ? p010PS_.Get() : nv12PS_.Get());
+        context_->PSSetShader(activeVideoPs, nullptr, 0);
         context_->PSSetConstantBuffers(0, 1, videoCB_.GetAddressOf());
         ID3D11ShaderResourceView* srvs[2] = { srvY.Get(), srvUV.Get() };
         context_->PSSetShaderResources(0, 2, srvs);
@@ -1463,10 +1936,10 @@ void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
 
     if (totalPresented == 1 && !firstFrameSent_.exchange(true)) {
         if (callbacks_.onFirstFramePresented) {
-            char diag[192] = {};
+            char diag[224] = {};
             std::snprintf(
                 diag, sizeof(diag),
-                "path=%s sameDev=%d fmt=%u coded=%ux%u disp=%ux%u crop=%u,%u vp=%ux%u vrr=%d",
+                "path=%s sameDev=%d fmt=%u coded=%ux%u disp=%ux%u crop=%u,%u vp=%ux%u vrr=%d hdr=%d",
                 submitGpu ? "gpu" : "cpu",
                 submitSameDev ? 1 : 0,
                 static_cast<unsigned>(fmt),
@@ -1474,7 +1947,8 @@ void D3D11Renderer::renderFrame(int slotIdx, bool isNewFrame) {
                 displayW, displayH,
                 cropLeft, cropTop,
                 vpW, vpH,
-                useTearing ? 1 : 0
+                useTearing ? 1 : 0,
+                hdrOutputActive_.load() ? 1 : 0
             );
             callbacks_.onFirstFramePresented(diag);
         }
@@ -1685,7 +2159,7 @@ void D3D11Renderer::renderTouchpadAndMenuOverlay(uint32_t viewportW, uint32_t vi
     context_->IASetVertexBuffers(0, 1, hudVB_.GetAddressOf(), &stride, &offset);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(hudVS_.Get(), nullptr, 0);
-    context_->PSSetShader(hudPS_.Get(), nullptr, 0);
+    context_->PSSetShader((hdrOutputActive_.load() && hudHdrPS_) ? hudHdrPS_.Get() : hudPS_.Get(), nullptr, 0);
     context_->PSSetShaderResources(0, 1, hudFontSrv_.GetAddressOf());
     context_->PSSetSamplers(0, 1, hudSampler_.GetAddressOf());
     float blendFactor[4] = { 0, 0, 0, 0 };
@@ -1710,9 +2184,10 @@ void D3D11Renderer::renderHudOverlay(uint32_t viewportW, uint32_t viewportH) {
     char line2[256] = {};
     std::snprintf(
         line1, sizeof(line1),
-        "D3D11 %s %s %ux%u %.1ffps %s(%uHz)%s",
+        "D3D11 %s %s%s %ux%u %.1ffps %s(%uHz)%s",
         st.hwDecodeActive ? "HW" : "SW",
         st.codecName.empty() ? "--" : st.codecName.c_str(),
+        st.hdrOutputActive ? " HDR10" : "",
         st.width, st.height,
         st.fps,
         st.tearingActive ? "VRR" : "VSYNC",
@@ -1810,7 +2285,7 @@ void D3D11Renderer::renderHudOverlay(uint32_t viewportW, uint32_t viewportH) {
     context_->IASetVertexBuffers(0, 1, hudVB_.GetAddressOf(), &stride, &offset);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(hudVS_.Get(), nullptr, 0);
-    context_->PSSetShader(hudPS_.Get(), nullptr, 0);
+    context_->PSSetShader((hdrOutputActive_.load() && hudHdrPS_) ? hudHdrPS_.Get() : hudPS_.Get(), nullptr, 0);
     context_->PSSetShaderResources(0, 1, hudFontSrv_.GetAddressOf());
     context_->PSSetSamplers(0, 1, hudSampler_.GetAddressOf());
     float blendFactor[4] = { 0, 0, 0, 0 };
@@ -1883,11 +2358,14 @@ void D3D11Renderer::shutdown() {
     hudFontSrv_.Reset();
     hudFontTex_.Reset();
     hudLayout_.Reset();
+    hudHdrPS_.Reset();
     hudPS_.Reset();
     hudVS_.Reset();
     videoCB_.Reset();
     rasterizerState_.Reset();
     linearSampler_.Reset();
+    nv12HdrPS_.Reset();
+    p010HdrPS_.Reset();
     p010PS_.Reset();
     nv12PS_.Reset();
     videoVS_.Reset();

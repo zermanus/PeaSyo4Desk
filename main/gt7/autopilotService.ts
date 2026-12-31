@@ -950,11 +950,16 @@ export class Gt7AutopilotService {
     const totalLen = this.activeProfile.totalLengthM;
     const effFinishS = this.controller.getEffectiveFinishS();
     const prevProgressRatio = totalLen > 0 ? this.maxProgressM / totalLen : 0;
+    const beforeFinishZone =
+      prevProgressRatio < 0.85 ||
+      (effFinishS > 300 &&
+        this.maxProgressM < effFinishS - 120 &&
+        debug.s < effFinishS - 120);
 
     // Detect GT7 pedal cut early so we neutralize leftX BEFORE the Fail Menu pops up
     const midRunInputCut =
       this.maxProgressM > 20 &&
-      prevProgressRatio < 0.85 &&
+      beforeFinishZone &&
       this.phase === "driving" &&
       frame.throttleRaw < 15 &&
       frame.brakeRaw < 15 &&
@@ -994,7 +999,7 @@ export class Gt7AutopilotService {
 
     const canDetectTakeover =
       this.maxProgressM > 20 &&
-      prevProgressRatio < 0.85 &&
+      beforeFinishZone &&
       this.phase === "driving" &&
       this.recentCmdWindow.length >= 6;
     if (canDetectTakeover) {
@@ -1166,6 +1171,7 @@ export class Gt7AutopilotService {
         maxBrakeDecel: Number(this.controller.getMaxBrakeDecelMps2().toFixed(2)),
         sanSteerPts: sanStats.modifiedPoints,
         kYaw: Number(sanStats.fittedYawSteerGain.toFixed(2)),
+        rackCapScale: Number(this.controller.getRackCapScale().toFixed(2)),
         ceilZones: this.controller.getProactiveCeilingZoneCount(),
         looseSurf: Number(this.controller.getLooseSurfaceFactor().toFixed(2)),
         formulaAero: Number(this.controller.getFormulaAeroFactor().toFixed(2)),
@@ -1432,9 +1438,14 @@ export class Gt7AutopilotService {
     }
 
     // Fail detection: game paused / left race mid-run
+    const beforeFinishFailZone =
+      progressRatio < 0.85 ||
+      (effFinishS > 300 &&
+        this.maxProgressM < effFinishS - 120 &&
+        debug.s < effFinishS - 120);
     if (
       this.maxProgressM > 15 &&
-      progressRatio < 0.85 &&
+      beforeFinishFailZone &&
       (!frame.flags.inRace || frame.flags.paused)
     ) {
       this.finalizeAttempt(

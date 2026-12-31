@@ -140,7 +140,8 @@ export function findProfilePath(query, dir = getProfilesDir()) {
     return (
       stem.includes(`-${q}-`) ||
       stem.startsWith(`${q}-`) ||
-      stem.includes(`license-${q}`)
+      stem.includes(`license-${q}-`) ||
+      stem.endsWith(`-${q}.json`)
     );
   });
   if (token) return token.path;

@@ -183,6 +183,20 @@ if (findProfilePath("s7")) {
   assert(maxBrk >= 25.0, `S-7 maxBrakeDecelMps2=${maxBrk.toFixed(2)} >= 25.0`);
   assert(maxProLat === 0, `S-7 zero inside sausage curb dive (max|proLat|=${maxProLat.toFixed(3)})`);
 }
+if (findProfilePath("s10")) {
+  const { profile } = loadProfile("s10");
+  const c = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  const rackScale = c.getRackCapScale();
+  const ceilZones = c.getProactiveCeilingZoneCount();
+  let maxProLat = 0;
+  for (let i = 0; i < c.proactiveLatOffsetM.length; i += 1) {
+    const a = Math.abs(c.proactiveLatOffsetM[i]);
+    if (a > maxProLat) maxProLat = a;
+  }
+  assert(rackScale >= 1.40, `S-10 rackCapScale=${rackScale.toFixed(3)} >= 1.40`);
+  assert(ceilZones === 0, `S-10 proactiveCeilingZones=${ceilZones} === 0`);
+  assert(maxProLat === 0, `S-10 zero false wet-kerb dive (max|proLat|=${maxProLat.toFixed(3)})`);
+}
 
 console.log("\n=== 4. BOG-RECOVERY AUTO-DOWNSHIFT UNIT TEST ===");
 if (hasS5) {
@@ -398,15 +412,20 @@ if (hasS5) {
 }
 
 console.log("\n=== 7. TARMAC / WET CLOSED-LOOP REGRESSION SUITE ===");
-for (const q of ["s7", "s6", "s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
+for (const q of ["s10", "s7", "s6", "s4", "s3", "s2", "s1", "ia10", "ia7", "ib10", "ib7"]) {
   if (!findProfilePath(q)) {
     console.log(`  [SKIP] Profile ${q} not found`);
     continue;
   }
   const { profile } = loadProfile(q);
   const c = new Gt7HybridController(profile, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
-  const r = runTarmacSim(profile, c, { gripScale: q === "ia7" ? 0.85 : 1.0 });
-  const goldOk = q !== "s7" || (r.lapSec !== null && r.lapSec <= 66.2);
+  const r = runTarmacSim(profile, c, {
+    gripScale: q === "ia7" ? 0.85 : 1.0,
+    maxSec: q === "s10" ? 170 : 160,
+  });
+  const goldOk =
+    (q !== "s7" || (r.lapSec !== null && r.lapSec <= 66.2)) &&
+    (q !== "s10" || (r.lapSec !== null && r.lapSec <= 145.5));
   assert(
     r.ok && goldOk,
     `${profile.name} closed-loop: ${r.ok && goldOk ? "PASS" : "FAIL"} lap=${r.lapSec?.toFixed(2) ?? "---"}s maxEy=${r.maxAbsEy.toFixed(2)}m rms=${r.rmsEy.toFixed(2)}m ${r.failReason || ""}`
@@ -652,6 +671,150 @@ if (findProfilePath("s7") && s7LogPath && fs.existsSync(s7LogPath)) {
   );
 } else {
   console.log("  [SKIP] S-7 profile or gt7-20261230-214504.log not present");
+}
+
+console.log("\n=== 7d. S-10 WET SPA BLANCHIMONT & LONG-TRACK TAKEOVER REPLAY CHECK ===");
+const s10LogPath = findLogPath("gt7-20261230-223718");
+if (findProfilePath("s10") && s10LogPath && fs.existsSync(s10LogPath)) {
+  const { profile: s10Prof } = loadProfile("s10");
+  const lines = fs.readFileSync(s10LogPath, "utf8").split(/\r?\n/);
+  const s10Idx = lines.findIndex((l) => l.includes("license-s10"));
+  let s10AttNum = 0;
+  const s10Att1 = [];
+  for (let i = Math.max(0, s10Idx); i < lines.length; i += 1) {
+    if (lines[i].includes("Attempt timer started")) {
+      s10AttNum += 1;
+      if (s10AttNum > 1) break;
+    } else if (s10AttNum === 1 && lines[i].includes("[drive]")) {
+      s10Att1.push(JSON.parse(lines[i].slice(lines[i].indexOf("{"))));
+    }
+  }
+  const oldProLatTbl = [
+    [5947.0, 0.0],
+    [5973.9, 0.44],
+    [5980.7, 0.59],
+    [5986.5, 0.72],
+    [5992.3, 0.82],
+    [5999.0, 0.9],
+    [6005.7, 0.95],
+    [6047.3, 0.95],
+    [6053.1, 0.93],
+    [6059.8, 0.87],
+    [6065.6, 0.81],
+    [6072.2, 0.72],
+    [6077.9, 0.63],
+    [6084.5, 0.51],
+    [6090.2, 0.42],
+    [6096.7, 0.31],
+    [6102.3, 0.21],
+    [6107.9, 0.14],
+    [6114.4, 0.07],
+    [6120.8, 0.02],
+    [6126.4, 0.0],
+  ];
+  const interpOldProLat = (s) => {
+    if (s <= oldProLatTbl[0][0] || s >= oldProLatTbl[oldProLatTbl.length - 1][0]) {
+      return 0;
+    }
+    for (let k = 1; k < oldProLatTbl.length; k += 1) {
+      if (s <= oldProLatTbl[k][0]) {
+        const [s0, v0] = oldProLatTbl[k - 1];
+        const [s1, v1] = oldProLatTbl[k];
+        return v0 + ((s - s0) / (s1 - s0)) * (v1 - v0);
+      }
+    }
+    return 0;
+  };
+  const cS10 = new Gt7HybridController(s10Prof, DEFAULT_AUTOPILOT_CONFIG, [], ResidualMlp.createZero());
+  let tMs = 0;
+  let nEntry = 0;
+  let maxEntrySt = -Infinity;
+  let nOutSlide = 0;
+  let maxOutR2 = -Infinity;
+  let nZeroWindow = 0;
+  let minZeroR2 = Infinity;
+  let sawOutW = false;
+  let thrLowHits = 0;
+  let brkHits = 0;
+  const effFinS10 = cS10.getEffectiveFinishS();
+  for (const p of s10Att1) {
+    if (p.s >= 6140 && p.s <= 6280 && p.s < effFinS10 - 120) {
+      const cmdThr = p.r2 / 255;
+      const cmdBrk = p.l2 / 255;
+      const vMps = p.v / 3.6;
+      const vTgtMps = p.vTgt / 3.6;
+      if (cmdBrk < 0.04 && cmdThr > 0.35 && p.bRaw >= 50) {
+        brkHits += 1;
+      }
+      if (
+        cmdBrk < 0.04 &&
+        p.bRaw < 15 &&
+        cmdThr >= 0.70 &&
+        p.tRaw < 210 &&
+        cmdThr * 255 - p.tRaw >= 50 &&
+        vTgtMps - vMps > 2.8
+      ) {
+        thrLowHits += 1;
+      }
+    }
+    if (p.s < 5850 || p.s > 6085) continue;
+    tMs += 100;
+    const sp = trajectory.sampleAtS(s10Prof, p.s);
+    const rawEy = p.ey + interpOldProLat(p.s);
+    const v = p.v / 3.6;
+    const psi = Math.atan2(sp.tx, sp.tz) + (p.ep * Math.PI) / 180;
+    const r = cS10.step(
+      makeDummyFrame(s10Prof, p.s, {
+        receivedAtMs: tMs,
+        posX: sp.x + rawEy * sp.tz,
+        posY: sp.y,
+        posZ: sp.z - rawEy * sp.tx,
+        velX: v * Math.sin(psi),
+        velZ: v * Math.cos(psi),
+        angVelY: p.yaw,
+        speedMps: v,
+        planarSpeedMps: v,
+        headingRad: psi,
+        bodySlipRad: ((p.slipDeg ?? 0) * Math.PI) / 180,
+        wheelRotation: p.wRot,
+        steeringAngularVelocity: p.wRate || 0,
+        rpm: p.rpm,
+        currentGear: p.g,
+        throttle: p.tRaw / 255,
+        brake: p.bRaw / 255,
+        throttleRaw: p.tRaw,
+        brakeRaw: p.bRaw,
+        wheelSlipRear: p.slipR,
+      })
+    );
+    if (p.s >= 5988 && p.s <= 6001) {
+      nEntry += 1;
+      if (r.debug.steerCmd > maxEntrySt) maxEntrySt = r.debug.steerCmd;
+    }
+    if (p.s >= 6037 && p.s <= 6062.5) {
+      nOutSlide += 1;
+      if (r.output.r2State > maxOutR2) maxOutR2 = r.output.r2State;
+      if (r.debug.guardFlags.includes("W")) sawOutW = true;
+    }
+    if (p.s >= 6050 && p.s <= 6062.5) {
+      nZeroWindow += 1;
+      if (r.output.r2State < minZeroR2) minZeroR2 = r.output.r2State;
+    }
+  }
+  assert(
+    nEntry > 0 && maxEntrySt > -0.60,
+    `S-10 Att#1 Blanchimont entry unwinds off wet kerb (s=5988..6001m): maxSteerCmd=${maxEntrySt.toFixed(2)} > -0.60 (n=${nEntry})`
+  );
+  assert(
+    nOutSlide > 0 && maxOutR2 < 120 && sawOutW && nZeroWindow > 0 && minZeroR2 === 0,
+    `S-10 Att#1 Blanchimont outward slide throttle lift (s=6037..6062.5m): maxR2=${maxOutR2} < 120, minR2(6050..6062.5)=${minZeroR2}, guardW=${sawOutW} (n=${nOutSlide})`
+  );
+  assert(
+    thrLowHits >= 10 && brkHits >= 8,
+    `S-10 Att#1 post-Blanchimont long-track takeover caught (s=6140..6280m < ${(effFinS10 - 120).toFixed(0)}m): aiThrLow=${thrLowHits} >= 10, aiBrake=${brkHits} >= 8`
+  );
+} else {
+  console.log("  [SKIP] S-10 profile or gt7-20261230-223718.log not present");
 }
 
 console.log(`\n=== SUMMARY: ${failures === 0 ? "ALL CHECKS PASSED" : `${failures} FAILURE(S)`} ===`);

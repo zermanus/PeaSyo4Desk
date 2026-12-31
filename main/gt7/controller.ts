@@ -168,6 +168,7 @@ export class Gt7HybridController {
   private readonly proactiveCeilingZoneCount: number;
   private readonly looseSurfaceFactor: number;
   private readonly formulaAeroFactor: number;
+  private readonly rackCapScale: number;
   private readonly demoP72DecelMps2: number;
   private readonly demoMaxWheelByBin: Float64Array;
   private readonly demoBetaRef: Float64Array;
@@ -528,6 +529,13 @@ export class Gt7HybridController {
     this.sanitizedSteerRef = sanitized;
     this.sanitizedSteerModifiedCount = modifiedCount;
     this.fittedYawSteerGain = fittedKYaw;
+    // GT7's DualSense speed limiter caps front tyre steering angle delta_max(v),
+    // so cars with slower steering racks (higher kYaw = |steerRef/yawRateRef|)
+    // achieve proportionally larger |wheelRotation| at full stick lock.
+    // Reference baseline (~2.95) preserves all <=3.05 profiles at 1.000 while
+    // matching slow-rack cars (e.g. kYaw=4.33 -> 1.47x) against real PS5 lock.
+    this.rackCapScale =
+      fittedKYaw > 3.05 ? clamp(fittedKYaw / 2.95, 1.0, 1.60) : 1.0;
     const fBrk = clamp((this.demoP72DecelMps2 - 22.0) / 8.0, 0, 1);
     const fLat = clamp((p90LatGBeta - 3.1) / 0.5, 0, 1);
     const fYaw = clamp((2.3 - fittedKYaw) / 0.4, 0, 1);
@@ -692,7 +700,10 @@ export class Gt7HybridController {
       }
       const rawZones: DefZone[] = [];
       let curZ: DefZone | null = null;
-      const dsCapScale = 1.0 + 0.45 * this.formulaAeroFactor;
+      const dsCapScale = Math.max(
+        1.0 + 0.45 * this.formulaAeroFactor,
+        this.rackCapScale
+      );
       for (let i = 0; i < nPts; i += 1) {
         const p = pts[i];
         const def = Math.abs(p.steerRef) - estDsCap(p.vRef) * dsCapScale;
@@ -902,6 +913,10 @@ export class Gt7HybridController {
 
   getFormulaAeroFactor(): number {
     return this.formulaAeroFactor;
+  }
+
+  getRackCapScale(): number {
+    return this.rackCapScale;
   }
 
   getMaxBrakeDecelMps2(): number {
@@ -1356,7 +1371,12 @@ export class Gt7HybridController {
         : -this.prevCmdHistory[2];
 
       // Compute tarmac Smith Predictor state only when tarmac blend is active.
-      const baseWMax = estimateDualSenseMaxWheelRad(frame.speedMps);
+      const rackWBlend = clamp((frame.speedMps - 24.0) / 10.0, 0, 1);
+      const effRackScale = 1.0 + (this.rackCapScale - 1.0) * rackWBlend;
+      const baseWMax = Math.min(
+        3.14,
+        estimateDualSenseMaxWheelRad(frame.speedMps) * effRackScale
+      );
       const binW =
         this.demoMaxWheelByBin[clamp(Math.floor(frame.speedMps / 10), 0, 9)];
       const formulaWMax = Math.max(
@@ -1451,16 +1471,14 @@ export class Gt7HybridController {
           headingTerm + crossTrackTerm * stabilityBlend + yawDampTerm;
         const countersteerCorrection = yawOversteerTerm + bodySlipTerm;
         const correction = baseCorrection + countersteerCorrection;
-        const maxWheelDelta = clamp(
-          1.30 - (frame.speedMps - 18) * 0.025,
-          0.85,
-          1.30
-        );
+        const maxWheelDelta =
+          clamp(1.30 - (frame.speedMps - 18) * 0.025, 0.85, 1.30) * effRackScale;
         const formulaSpeedDamp =
           fa > 0.01
             ? 1.0 - 0.35 * fa * clamp((frame.speedMps - 28.0) / 22.0, 0, 1)
             : 1.0;
-        const rawBaseWheelCorr = 1.40 * formulaSpeedDamp * baseCorrection;
+        const rawBaseWheelCorr =
+          1.40 * effRackScale * formulaSpeedDamp * baseCorrection;
         const isUnwindingLead = rawBaseWheelCorr * guardedLeadSteer < 0;
         const unwindAuthority =
           0.35 +
@@ -1871,14 +1889,18 @@ export class Gt7HybridController {
         ) {
           const predHorizon = isUltraHighSpeed ? 0.50 : 0.45;
           const ceilPredM = wallOutwardErrM + predHorizon * velOutwardRateMps;
+          const fastOutwardDiverge =
+            !isUltraHighSpeed &&
+            velOutwardRateMps > 1.35 &&
+            wallOutwardErrM > 0.30;
           const liftPredThresh = isUltraHighSpeed
             ? 0.72
-            : isCornerExitOpening
+            : isCornerExitOpening && !fastOutwardDiverge
             ? 1.85
             : 1.05;
           const liftErrMin = isUltraHighSpeed
             ? 0.05
-            : isCornerExitOpening
+            : isCornerExitOpening && !fastOutwardDiverge
             ? 0.90
             : 0.25;
           const brakePredThresh = isUltraHighSpeed
@@ -1894,7 +1916,11 @@ export class Gt7HybridController {
           if (ceilPredM > liftPredThresh && wallOutwardErrM > liftErrMin) {
             const ceilSev = clamp((ceilPredM - liftPredThresh) / 1.15, 0, 1);
             const minThrFloor =
-              isCornerExitOpening && wallOutwardErrM < 1.90 ? 0.45 : 0.0;
+              isCornerExitOpening &&
+              !fastOutwardDiverge &&
+              wallOutwardErrM < 1.90
+                ? 0.45
+                : 0.0;
             const ceilMaxThrottle = clamp(1.0 - ceilSev, minThrFloor, 1.0);
             if (throttleCmd > ceilMaxThrottle) {
               wideLiftActive = true;

@@ -123,9 +123,25 @@ export const StreamSessionManager = {
   isNativeStreamActive() {
     return activeMode === "native" && NativeD3d11StreamSessionService.isSessionActive();
   },
-  startNativeStreamOverlay(data: any) {
-    activeMode = "native";
+  async startNativeStreamOverlay(data: any) {
+    if (!isNativePlayerAvailable()) {
+      throw new Error("Native D3D11 player addon is unavailable on this platform.");
+    }
+    if (activeMode !== "native") {
+      await services[activeMode].stopSession(false).catch(() => undefined);
+      activeMode = "native";
+    }
     return NativeD3d11StreamSessionService.startOverlayWindow(data);
+  },
+  async stopAllSessions() {
+    const tasks: Array<Promise<unknown>> = [];
+    if (NativeD3d11StreamSessionService.isSessionActive()) {
+      tasks.push(NativeD3d11StreamSessionService.stopSession().catch(() => undefined));
+    }
+    if (activeMode !== "native") {
+      tasks.push(services[activeMode].stopSession(true).catch(() => undefined));
+    }
+    await Promise.all(tasks);
   },
   getPendingNativeStreamConfig() {
     return NativeD3d11StreamSessionService.getPendingConfig();

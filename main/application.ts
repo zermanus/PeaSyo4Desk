@@ -5,6 +5,8 @@ import Debug from "debug";
 import { createWindow } from "./helpers";
 import Ipc from "./ipc";
 import Authentication from "./authentication";
+import { StreamSessionManager } from "./stream/serviceManager";
+import { NativeGamepadTestService } from "./gamepad/nativeTestService";
 import { defaultSettings } from '../renderer/context/userContext.defaults'
 
 
@@ -53,6 +55,7 @@ export default class Application {
   private _isLinux: boolean = process.platform === "linux";
   private _isQuitting: boolean = false;
   private _hidSessionConfigured = false;
+  private _powerSaveBlockerId: number | null = null;
 
   public _mainWindow;
   public _ipc: Ipc;
@@ -142,8 +145,18 @@ export default class Application {
     }
 
     // Prevent display from sleeping
-    const id = powerSaveBlocker.start('prevent-display-sleep')
-    console.log('Prevent sleep state:' + powerSaveBlocker.isStarted(id))
+    this._powerSaveBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+    console.log('Prevent sleep state:' + powerSaveBlocker.isStarted(this._powerSaveBlockerId))
+  }
+
+  private cleanupBackgroundResources() {
+    StreamSessionManager.attachMainWindow(null);
+    void StreamSessionManager.stopAllSessions().catch(() => undefined);
+    try {
+      NativeGamepadTestService.stop();
+    } catch {
+      // ignore
+    }
   }
 
   log(namespace = "application", ...args) {
@@ -249,7 +262,14 @@ export default class Application {
         ? this._mainWindow.show()
         : this.openMainWindow();
     });
-    ElectronApp.on("before-quit", () => (this._isQuitting = true));
+    ElectronApp.on("before-quit", () => {
+      this._isQuitting = true;
+      this.cleanupBackgroundResources();
+      if (this._powerSaveBlockerId !== null && powerSaveBlocker.isStarted(this._powerSaveBlockerId)) {
+        powerSaveBlocker.stop(this._powerSaveBlockerId);
+        this._powerSaveBlockerId = null;
+      }
+    });
   }
 
   configureDualSenseWebHidSession() {
@@ -356,6 +376,7 @@ export default class Application {
           __filename + "[openMainWindow()] Main windows has been closed"
         );
         this._mainWindow = undefined;
+        this.cleanupBackgroundResources();
       }
     });
 

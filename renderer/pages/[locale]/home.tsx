@@ -108,19 +108,32 @@ function Home() {
 
     void initializeLoginState();
 
-    const onNativeStreamEnded = () => {
+    return () => {
+      active = false;
+    };
+  }, [setTheme]);
+
+  useEffect(() => {
+    const onNativeStreamEnded = (_event: any, payload?: { stopped?: boolean; error?: string }) => {
+      if (payload?.error) {
+        addToast({
+          title: tCommon("Error") || "Error",
+          description: String(payload.error),
+          color: "danger",
+        });
+        return;
+      }
       markStreamDisconnectCooldown();
       setCooldownNow(Date.now());
     };
     const nativeEndedListener = Ipc.onRaw?.("native-stream-ended", onNativeStreamEnded);
 
     return () => {
-      active = false;
       if (nativeEndedListener) {
         Ipc.removeListener("native-stream-ended", nativeEndedListener);
       }
     };
-  }, [setTheme]);
+  }, [tCommon]);
 
   useEffect(() => {
     if (!isLogined) {

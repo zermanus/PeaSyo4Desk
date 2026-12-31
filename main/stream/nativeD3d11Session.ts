@@ -208,22 +208,6 @@ const toRumbleUnit = (rawVal: unknown, rawPeak: unknown) => {
   return val > 1 ? clamp01(val / 255) : clamp01(val);
 };
 
-const focusElectronWindow = () => {
-  if (mainAppWindow && !mainAppWindow.isDestroyed()) {
-    if (mainAppWindow.isMinimized()) mainAppWindow.restore();
-    mainAppWindow.show();
-    mainAppWindow.focus();
-    return;
-  }
-  if (!streamWebContents || streamWebContents.isDestroyed()) return;
-  const win = BrowserWindow.fromWebContents(streamWebContents);
-  if (win && !win.isDestroyed()) {
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
-  }
-};
-
 const clearVirtualButtonTimers = () => {
   while (virtualButtonTimers.length > 0) {
     const timer = virtualButtonTimers.pop();
@@ -295,13 +279,16 @@ const setOverlayState = (opts: {
   if (opts.clickThrough) {
     overlayWindow.setIgnoreMouseEvents(true, { forward: true });
     overlayWindow.showInactive();
+    overlayWindow.moveTop();
   } else {
     overlayWindow.setIgnoreMouseEvents(false);
     if (opts.focus) {
       overlayWindow.show();
       overlayWindow.focus();
+      overlayWindow.moveTop();
     } else {
       overlayWindow.showInactive();
+      overlayWindow.moveTop();
     }
   }
 };
@@ -342,7 +329,7 @@ const startOverlayWindow = async (args: {
     mainAppWindow = args.mainWindow;
   }
   if (streamSession || nativeHandle || overlayWindow) {
-    cleanupSession();
+    cleanupSession({ restoreMainWindow: false });
   }
 
   pendingNativeStreamConfig = args.pendingConfig || null;
@@ -397,11 +384,25 @@ const startOverlayWindow = async (args: {
       overlayWindow = null;
       overlayWindowReady = false;
       pendingOpenMenuOnReady = false;
+      if (!isShuttingDown && (nativeHandle || streamSession)) {
+        void stopSession();
+      }
+    }
+  });
+
+  createdOverlay.webContents.on("render-process-gone", () => {
+    if (overlayWindow === createdOverlay && !isShuttingDown) {
+      void stopSession();
     }
   });
 
   const url = resolveOverlayUrl(String(args.locale || "en"));
-  await createdOverlay.loadURL(url);
+  try {
+    await createdOverlay.loadURL(url);
+  } catch (error) {
+    cleanupSession({ restoreMainWindow: false });
+    throw error;
+  }
   return { started: true };
 };
 
@@ -721,8 +722,9 @@ const startNetStatsTimer = () => {
   }, NET_STATS_POLL_INTERVAL_MS);
 };
 
-const cleanupSession = () => {
+const cleanupSession = (options?: { restoreMainWindow?: boolean; error?: string }) => {
   if (isShuttingDown) return;
+  const restoreMainWindow = options?.restoreMainWindow !== false;
   isShuttingDown = true;
   clearNetStatsTimer();
   clearVirtualButtonTimers();
@@ -780,6 +782,7 @@ const cleanupSession = () => {
   }
 
   destroyOverlayWindow();
+  streamWebContents = null;
 
   if (streamSession) {
     try {
@@ -817,12 +820,15 @@ const cleanupSession = () => {
   verboseLogger = null;
 
   // Golden invariant: always restore main Electron window when native session stops
-  if (mainAppWindow && !mainAppWindow.isDestroyed()) {
+  if (restoreMainWindow && mainAppWindow && !mainAppWindow.isDestroyed()) {
     try {
       if (mainAppWindow.isMinimized()) mainAppWindow.restore();
       mainAppWindow.show();
       mainAppWindow.focus();
-      mainAppWindow.webContents.send("native-stream-ended", { stopped: true });
+      mainAppWindow.webContents.send("native-stream-ended", {
+        stopped: true,
+        ...(options?.error ? { error: options.error } : {}),
+      });
     } catch {
       // ignore
     }
@@ -1079,6 +1085,7 @@ const startSession = async (args: NativeStreamSessionArgs) => {
       if (bounds) syncOverlayBounds(bounds);
       overlayWindow.setIgnoreMouseEvents(true, { forward: true });
       overlayWindow.showInactive();
+      overlayWindow.moveTop();
     }
 
     // Hide main Electron window so only a single window exists on screen and taskbar
@@ -1220,7 +1227,8 @@ const startSession = async (args: NativeStreamSessionArgs) => {
       verboseLogPath: verboseLogger?.filePath,
     };
   } catch (error: any) {
-    cleanupSession();
+    const errorMessage = error?.message || String(error || "Failed to start Native D3D11 session.");
+    cleanupSession({ restoreMainWindow: true, error: errorMessage });
     throw error;
   }
 };
@@ -1457,7 +1465,7 @@ export const NativeD3d11StreamSessionService = {
   attachStreamWebContents: (wc: WebContents | null | undefined) => {
     streamWebContents = wc && !wc.isDestroyed() ? wc : null;
   },
-  isSessionActive: () => !!(nativeHandle || overlayWindow),
+  isSessionActive: () => !!(nativeHandle || overlayWindow || streamSession),
   startOverlayWindow,
   getPendingConfig: () => pendingNativeStreamConfig,
   setOverlayState,

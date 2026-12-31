@@ -111,6 +111,39 @@ function NativeStreamOverlayPage() {
   const micEnabledRef = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const showBrightnessModalRef = useRef(showBrightnessModal);
+  showBrightnessModalRef.current = showBrightnessModal;
+
+  useEffect(() => {
+    setHudVisible(!!settings?.native_hud);
+    const nextBrightness = Math.round(
+      clampNumber(settings?.stream_brightness, BRIGHTNESS_MIN, BRIGHTNESS_MAX, BRIGHTNESS_DEFAULT)
+    );
+    setBrightness(nextBrightness);
+    if (!showBrightnessModalRef.current) {
+      setBrightnessDraft(nextBrightness);
+    }
+    setDisconnectAndStandby(!!settings?.stream_disconnect_standby);
+    setTouchpadPosition(normalizeTouchpadPosition(settings?.stream_touchpad_position));
+    setTouchpadScale(
+      clampNumber(settings?.stream_touchpad_scale, TOUCHPAD_SCALE_MIN, TOUCHPAD_SCALE_MAX, 1)
+    );
+    setTouchpadOpacity(
+      clampNumber(
+        settings?.stream_touchpad_opacity,
+        TOUCHPAD_OPACITY_MIN,
+        TOUCHPAD_OPACITY_MAX,
+        TOUCHPAD_OPACITY_DEFAULT
+      )
+    );
+  }, [
+    settings?.native_hud,
+    settings?.stream_brightness,
+    settings?.stream_disconnect_standby,
+    settings?.stream_touchpad_position,
+    settings?.stream_touchpad_scale,
+    settings?.stream_touchpad_opacity,
+  ]);
 
   const stopMic = (notify = true) => {
     const cap = micCaptureRef.current;

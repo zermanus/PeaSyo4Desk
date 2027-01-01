@@ -222,8 +222,8 @@ export const isNativePlayerAvailable = (): boolean => {
   return getNativePlayerCapabilities().available;
 };
 
-export const getNativePlayerCapabilities = (): NativePlayerCapabilities => {
-  if (cachedCapabilities) {
+export const getNativePlayerCapabilities = (forceRefresh = false): NativePlayerCapabilities => {
+  if (cachedCapabilities && !forceRefresh) {
     return cachedCapabilities;
   }
 

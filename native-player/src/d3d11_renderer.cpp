@@ -224,13 +224,33 @@ float3 pqToLinear(float3 value) {
     return pow(num / den, 1.0 / m1);
 }
 
-float3 acesTonemap(float3 value) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return saturate((value * (a * value + b)) / (value * (c * value + d) + e));
+// ITU-R BT.2390-10 EETF in ST.2084 PQ space (1000-nit mastering -> 203-nit SDR reference white)
+float bt2390EetfPq(float ePq) {
+    const float kPqLw = 0.751827096247041;    // ST.2084 PQ(1000 / 10000)
+    const float kPqLmax = 0.5806888810416109; // ST.2084 PQ(203 / 10000)
+    const float kMaxLum = kPqLmax / kPqLw;
+    const float kKs = 1.5 * kMaxLum - 0.5;
+
+    float e1 = saturate(ePq / kPqLw);
+    if (e1 <= kKs) {
+        return e1 * kPqLw;
+    }
+
+    float t = (e1 - kKs) / (1.0 - kKs);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float p = (2.0 * t3 - 3.0 * t2 + 1.0) * kKs +
+              (t3 - 2.0 * t2 + t) * (1.0 - kKs) +
+              (-2.0 * t3 + 3.0 * t2) * kMaxLum;
+    return p * kPqLw;
+}
+
+float3 bt2020ToBt709(float3 c) {
+    return float3(
+        1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+       -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+       -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    );
 }
 
 float3 linearToSrgb(float3 value) {
@@ -253,17 +273,39 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float cb = clamp((u10 - 512.0) / 896.0, -0.5, 0.5);
     float cr = clamp((v10 - 512.0) / 896.0, -0.5, 0.5);
 
-    // BT.2020 limited-range YCbCr -> PQ RGB
+    // BT.2020 limited-range YCbCr -> ST.2084 PQ RGB
     float3 pqRgb = saturate(float3(
         y + 1.4746 * cr,
         y - 0.164553 * cb - 0.571353 * cr,
         y + 1.8814 * cb
     ));
 
-    float3 linearHdr = pqToLinear(pqRgb) * (10000.0 / 203.0);
-    float3 linearSdr = acesTonemap(linearHdr);
-    float3 srgb = linearToSrgb(linearSdr);
-    return float4(saturate(srgb * brightness), 1.0);
+    float3 linear2020 = pqToLinear(pqRgb);
+    float maxRgb = max(linear2020.r, max(linear2020.g, linear2020.b));
+    float3 mapped2020 = float3(0.0, 0.0, 0.0);
+    if (maxRgb > 1e-7) {
+        float peakPq = max(pqRgb.r, max(pqRgb.g, pqRgb.b));
+        float targetPq = bt2390EetfPq(peakPq);
+        float targetLinear = pqToLinear(float3(targetPq, targetPq, targetPq)).r;
+        float scale = (targetLinear * (10000.0 / 203.0)) / maxRgb;
+        mapped2020 = linear2020 * scale;
+    }
+
+    // BT.2020 -> BT.709 (sRGB) gamut conversion with luminance-preserving gamut clip
+    float3 linear709 = bt2020ToBt709(mapped2020);
+    float minC = min(linear709.r, min(linear709.g, linear709.b));
+    if (minC < 0.0) {
+        float luma709 = max(dot(linear709, float3(0.2126, 0.7152, 0.0722)), 0.0);
+        float t = saturate(luma709 / max(luma709 - minC, 1e-6));
+        linear709 = lerp(float3(luma709, luma709, luma709), linear709, t);
+    }
+    float maxC = max(linear709.r, max(linear709.g, linear709.b));
+    if (maxC > 1.0) {
+        linear709 /= maxC;
+    }
+
+    float3 srgb = linearToSrgb(saturate(linear709 * max(brightness, 0.0)));
+    return float4(srgb, 1.0);
 }
 )";
 
@@ -893,6 +935,192 @@ bool D3D11Renderer::testP010HdrRenderReadback(std::string& detailOut) {
     return centerOk && barOk;
 }
 
+bool D3D11Renderer::testP010SdrRenderReadback(std::string& detailOut) {
+    D3D11Renderer r;
+    VideoStreamConfig cfg;
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.fps = 60;
+    cfg.codec = VideoCodec::H265_HDR;
+    if (!r.initDevice(cfg, detailOut)) {
+        return false;
+    }
+
+    constexpr uint32_t kW = 64;
+    constexpr uint32_t kH = 64;
+    constexpr size_t kYElems = kW * kH;
+    constexpr size_t kUvElems = kW * (kH / 2);
+
+    // 100-nit pure sRGB red encoded as BT.2020 ST.2084 PQ limited-range P010
+    std::vector<uint16_t> slice0(kYElems + kUvElems, 0);
+    std::vector<uint16_t> slice1(kYElems + kUvElems, 0);
+    std::fill_n(slice1.data(), kYElems, static_cast<uint16_t>(341u << 6));
+    for (size_t i = 0; i < kUvElems; i += 2) {
+        slice1[kYElems + i] = static_cast<uint16_t>(446u << 6);
+        slice1[kYElems + i + 1] = static_cast<uint16_t>(601u << 6);
+    }
+
+    D3D11_TEXTURE2D_DESC srcDesc = {};
+    srcDesc.Width = kW;
+    srcDesc.Height = kH;
+    srcDesc.MipLevels = 1;
+    srcDesc.ArraySize = 2;
+    srcDesc.Format = DXGI_FORMAT_P010;
+    srcDesc.SampleDesc.Count = 1;
+    srcDesc.Usage = D3D11_USAGE_DEFAULT;
+    srcDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initData[2] = {};
+    initData[0].pSysMem = slice0.data();
+    initData[0].SysMemPitch = kW * sizeof(uint16_t);
+    initData[1].pSysMem = slice1.data();
+    initData[1].SysMemPitch = kW * sizeof(uint16_t);
+
+    ComPtr<ID3D11Texture2D> srcTex;
+    HRESULT hr = r.device_->CreateTexture2D(&srcDesc, initData, srcTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(P010 SDR array) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    if (!r.submitDecodedGpuFrame(srcTex.Get(), 1, kW, kH, kW, kH, 0, 0, DXGI_FORMAT_P010, 0, 0, 0)) {
+        detailOut = "submitDecodedGpuFrame(P010 SDR) returned false";
+        r.shutdown();
+        return false;
+    }
+
+    int slotIdx = r.latestSlot_.load();
+    if (slotIdx < 0 || !r.slots_[slotIdx].srvY || !r.slots_[slotIdx].srvUV) {
+        detailOut = "Submitted P010 SDR slot missing SRVs";
+        r.shutdown();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC rtDesc = {};
+    rtDesc.Width = kW;
+    rtDesc.Height = kH;
+    rtDesc.MipLevels = 1;
+    rtDesc.ArraySize = 1;
+    rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1;
+    rtDesc.Usage = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    ComPtr<ID3D11Texture2D> rtTex;
+    hr = r.device_->CreateTexture2D(&rtDesc, nullptr, rtTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(P010 SDR RT) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    ComPtr<ID3D11RenderTargetView> rtView;
+    hr = r.device_->CreateRenderTargetView(rtTex.Get(), nullptr, rtView.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateRenderTargetView(P010 SDR) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC stageDesc = rtDesc;
+    stageDesc.Usage = D3D11_USAGE_STAGING;
+    stageDesc.BindFlags = 0;
+    stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ComPtr<ID3D11Texture2D> stageTex;
+    hr = r.device_->CreateTexture2D(&stageDesc, nullptr, stageTex.GetAddressOf());
+    if (FAILED(hr)) {
+        detailOut = formatHr("CreateTexture2D(P010 SDR staging) failed", hr);
+        r.shutdown();
+        return false;
+    }
+
+    VideoConstantBuffer cb = {};
+    cb.uvScale[0] = 1.0f;
+    cb.uvScale[1] = 1.0f;
+    cb.uvOffset[0] = 0.0f;
+    cb.uvOffset[1] = 0.0f;
+    cb.posScale[0] = 0.5f;
+    cb.posScale[1] = 1.0f;
+    cb.brightness = 1.0f;
+
+    uint8_t center[4] = {};
+    uint8_t bar[4] = {};
+    bool mappedOk = false;
+
+    {
+        std::lock_guard<std::mutex> ctxLock(r.contextMutex_);
+        D3D11_MAPPED_SUBRESOURCE cbMap = {};
+        if (SUCCEEDED(r.context_->Map(r.videoCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap))) {
+            std::memcpy(cbMap.pData, &cb, sizeof(cb));
+            r.context_->Unmap(r.videoCB_.Get(), 0);
+        } else {
+            detailOut = "Map(videoCB) failed";
+            r.shutdown();
+            return false;
+        }
+
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        ID3D11RenderTargetView* rtvPtr = rtView.Get();
+        r.context_->OMSetRenderTargets(1, &rtvPtr, nullptr);
+        r.context_->ClearRenderTargetView(rtvPtr, black);
+
+        D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f };
+        r.context_->RSSetViewports(1, &vp);
+        r.context_->RSSetState(r.rasterizerState_.Get());
+
+        r.context_->IASetInputLayout(nullptr);
+        r.context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        r.context_->VSSetShader(r.videoVS_.Get(), nullptr, 0);
+        r.context_->VSSetConstantBuffers(0, 1, r.videoCB_.GetAddressOf());
+        r.context_->PSSetShader(r.p010PS_.Get(), nullptr, 0);
+        r.context_->PSSetConstantBuffers(0, 1, r.videoCB_.GetAddressOf());
+        ID3D11ShaderResourceView* srvs[2] = { r.slots_[slotIdx].srvY.Get(), r.slots_[slotIdx].srvUV.Get() };
+        r.context_->PSSetShaderResources(0, 2, srvs);
+        r.context_->PSSetSamplers(0, 1, r.linearSampler_.GetAddressOf());
+        r.context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        r.context_->Draw(6, 0);
+
+        ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+        r.context_->PSSetShaderResources(0, 2, nullSrvs);
+        r.context_->OMSetRenderTargets(0, nullptr, nullptr);
+
+        r.context_->CopyResource(stageTex.Get(), rtTex.Get());
+
+        D3D11_MAPPED_SUBRESOURCE readMap = {};
+        hr = r.context_->Map(stageTex.Get(), 0, D3D11_MAP_READ, 0, &readMap);
+        if (SUCCEEDED(hr) && readMap.pData) {
+            const uint8_t* base = static_cast<const uint8_t*>(readMap.pData);
+            const uint8_t* row32 = base + static_cast<size_t>(32) * readMap.RowPitch;
+            std::memcpy(center, row32 + 32 * 4, 4);
+            std::memcpy(bar, row32 + 4 * 4, 4);
+            r.context_->Unmap(stageTex.Get(), 0);
+            mappedOk = true;
+        }
+    }
+
+    r.shutdown();
+
+    if (!mappedOk) {
+        detailOut = formatHr("Map(P010 SDR staging) failed", hr);
+        return false;
+    }
+
+    char buf[160] = {};
+    std::snprintf(
+        buf, sizeof(buf),
+        "center=(%u,%u,%u,%u) letterbox=(%u,%u,%u,%u)",
+        center[0], center[1], center[2], center[3],
+        bar[0], bar[1], bar[2], bar[3]
+    );
+    detailOut = buf;
+
+    const bool centerOk = (center[0] >= 175 && center[0] <= 198 && center[1] <= 8 && center[2] <= 8 && center[3] == 255);
+    const bool barOk = (bar[0] == 0 && bar[1] == 0 && bar[2] == 0 && bar[3] == 255);
+    return centerOk && barOk;
+}
+
 bool D3D11Renderer::testNv12RenderReadback(std::string& detailOut) {
     D3D11Renderer r;
     VideoStreamConfig cfg;
@@ -1501,8 +1729,7 @@ bool D3D11Renderer::createSwapChainForWindow(HWND hwnd, uint32_t width, uint32_t
     swapChainFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    DXGI_OUTPUT_DESC1 outDesc = {};
-    const bool monitorHdr = queryMonitorHdrEnabled(mon, &outDesc);
+    const bool monitorHdr = queryMonitorHdrEnabled(mon, nullptr);
     const bool wantHdr10 = (config_.codec == VideoCodec::H265_HDR && monitorHdr);
 
     auto tryCreate = [&](DXGI_FORMAT fmt, ComPtr<IDXGISwapChain3>& outSc3, HRESULT& outHr) -> bool {
@@ -1557,11 +1784,9 @@ bool D3D11Renderer::createSwapChainForWindow(HWND hwnd, uint32_t width, uint32_t
                     meta.GreenPrimary[0] = 8500;  meta.GreenPrimary[1] = 39850;
                     meta.BluePrimary[0] = 6550;   meta.BluePrimary[1] = 2300;
                     meta.WhitePoint[0] = 15635;   meta.WhitePoint[1] = 16450;
-                    float maxLum = (outDesc.MaxLuminance >= 100.0f && outDesc.MaxLuminance <= 10000.0f)
-                        ? outDesc.MaxLuminance : 1000.0f;
-                    meta.MaxMasteringLuminance = static_cast<UINT>(maxLum);
+                    meta.MaxMasteringLuminance = 1000;
                     meta.MinMasteringLuminance = 50; // 0.005 nit in 0.0001-nit units
-                    meta.MaxContentLightLevel = static_cast<UINT16>(std::min<float>(maxLum, 1000.0f));
+                    meta.MaxContentLightLevel = 1000;
                     meta.MaxFrameAverageLightLevel = 400;
                     sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta), &meta);
                 }

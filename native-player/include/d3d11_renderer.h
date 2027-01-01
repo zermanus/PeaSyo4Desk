@@ -65,6 +65,9 @@ public:
     // End-to-end headless GPU P010 HDR10 PQ passthrough render + 10-bit pixel readback verification
     static bool testP010HdrRenderReadback(std::string& detailOut);
 
+    // End-to-end headless GPU P010 HDR->SDR (BT.2390 EETF + BT.2020->BT.709) render + readback verification
+    static bool testP010SdrRenderReadback(std::string& detailOut);
+
     bool initDevice(const VideoStreamConfig& config, std::string& errorOut);
     bool start(const VideoStreamConfig& config, D3D11RendererCallbacks callbacks, std::string& errorOut);
     void stop();

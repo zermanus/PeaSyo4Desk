@@ -115,7 +115,7 @@ export const StreamSessionManager = {
     return getActiveService().getPerformanceStats();
   },
   getNativeCapabilities() {
-    return getNativePlayerCapabilities();
+    return getNativePlayerCapabilities(true);
   },
   attachMainWindow(win: any) {
     NativeD3d11StreamSessionService.attachMainWindow(win);

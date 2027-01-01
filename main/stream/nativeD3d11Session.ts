@@ -927,7 +927,7 @@ const startSession = async (args: NativeStreamSessionArgs) => {
   }
 
   const binding = getNativePlayerBinding();
-  const caps = getNativePlayerCapabilities();
+  const caps = getNativePlayerCapabilities(true);
   if (!binding || !caps.available) {
     throw new Error("Native D3D11 player addon is unavailable on this platform.");
   }

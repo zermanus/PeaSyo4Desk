@@ -87,13 +87,32 @@ vec3 pqToLinear(vec3 value) {
   return pow(numerator / denominator, vec3(1.0 / m1));
 }
 
-vec3 acesTonemap(vec3 value) {
-  const float a = 2.51;
-  const float b = 0.03;
-  const float c = 2.43;
-  const float d = 0.59;
-  const float e = 0.14;
-  return clamp((value * (a * value + b)) / (value * (c * value + d) + e), 0.0, 1.0);
+float bt2390EetfPq(float ePq) {
+  const float kPqLw = 0.751827096247041;    // ST.2084 PQ(1000 / 10000)
+  const float kPqLmax = 0.5806888810416109; // ST.2084 PQ(203 / 10000)
+  const float kMaxLum = kPqLmax / kPqLw;
+  const float kKs = 1.5 * kMaxLum - 0.5;
+
+  float e1 = clamp(ePq / kPqLw, 0.0, 1.0);
+  if (e1 <= kKs) {
+    return e1 * kPqLw;
+  }
+
+  float t = (e1 - kKs) / (1.0 - kKs);
+  float t2 = t * t;
+  float t3 = t2 * t;
+  float p = (2.0 * t3 - 3.0 * t2 + 1.0) * kKs +
+            (t3 - 2.0 * t2 + t) * (1.0 - kKs) +
+            (-2.0 * t3 + 3.0 * t2) * kMaxLum;
+  return p * kPqLw;
+}
+
+vec3 bt2020ToBt709(vec3 c) {
+  return vec3(
+    1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+   -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+   -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+  );
 }
 
 vec3 linearToSrgb(vec3 value) {
@@ -123,9 +142,30 @@ void main() {
     y + 1.8814 * cb
   ), 0.0, 1.0);
 
-  vec3 linearHdr = pqToLinear(pqRgb) * (10000.0 / 203.0);
-  vec3 linearSdr = acesTonemap(linearHdr);
-  vec3 srgb = linearToSrgb(linearSdr);
+  vec3 linear2020 = pqToLinear(pqRgb);
+  float maxRgb = max(linear2020.r, max(linear2020.g, linear2020.b));
+  vec3 mapped2020 = vec3(0.0);
+  if (maxRgb > 1e-7) {
+    float peakPq = max(pqRgb.r, max(pqRgb.g, pqRgb.b));
+    float targetPq = bt2390EetfPq(peakPq);
+    float targetLinear = pqToLinear(vec3(targetPq)).r;
+    float scale = (targetLinear * (10000.0 / 203.0)) / maxRgb;
+    mapped2020 = linear2020 * scale;
+  }
+
+  vec3 linear709 = bt2020ToBt709(mapped2020);
+  float minC = min(linear709.r, min(linear709.g, linear709.b));
+  if (minC < 0.0) {
+    float luma709 = max(dot(linear709, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float t = clamp(luma709 / max(luma709 - minC, 1e-6), 0.0, 1.0);
+    linear709 = mix(vec3(luma709), linear709, t);
+  }
+  float maxC = max(linear709.r, max(linear709.g, linear709.b));
+  if (maxC > 1.0) {
+    linear709 /= maxC;
+  }
+
+  vec3 srgb = linearToSrgb(clamp(linear709, 0.0, 1.0));
   outColor = vec4(srgb, 1.0);
 }
 `;
@@ -152,13 +192,32 @@ vec3 pqToLinear(vec3 value) {
   return pow(numerator / denominator, vec3(1.0 / m1));
 }
 
-vec3 acesTonemap(vec3 value) {
-  const float a = 2.51;
-  const float b = 0.03;
-  const float c = 2.43;
-  const float d = 0.59;
-  const float e = 0.14;
-  return clamp((value * (a * value + b)) / (value * (c * value + d) + e), 0.0, 1.0);
+float bt2390EetfPq(float ePq) {
+  const float kPqLw = 0.751827096247041;    // ST.2084 PQ(1000 / 10000)
+  const float kPqLmax = 0.5806888810416109; // ST.2084 PQ(203 / 10000)
+  const float kMaxLum = kPqLmax / kPqLw;
+  const float kKs = 1.5 * kMaxLum - 0.5;
+
+  float e1 = clamp(ePq / kPqLw, 0.0, 1.0);
+  if (e1 <= kKs) {
+    return e1 * kPqLw;
+  }
+
+  float t = (e1 - kKs) / (1.0 - kKs);
+  float t2 = t * t;
+  float t3 = t2 * t;
+  float p = (2.0 * t3 - 3.0 * t2 + 1.0) * kKs +
+            (t3 - 2.0 * t2 + t) * (1.0 - kKs) +
+            (-2.0 * t3 + 3.0 * t2) * kMaxLum;
+  return p * kPqLw;
+}
+
+vec3 bt2020ToBt709(vec3 c) {
+  return vec3(
+    1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+   -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+   -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+  );
 }
 
 vec3 linearToSrgb(vec3 value) {
@@ -174,8 +233,9 @@ void main() {
   ivec2 yCoord = min(ivec2(v_texCoord * vec2(ySize)), ySize - ivec2(1));
   ivec2 uvCoord = min(ivec2(v_texCoord * vec2(uvSize)), uvSize - ivec2(1));
 
-  float yRaw = float(texelFetch(u_texY, yCoord, 0).r & 1023u);
-  uvec2 uvRaw = texelFetch(u_texUV, uvCoord, 0).rg & uvec2(1023u);
+  // P010 stores 10-bit samples in the upper 10 bits of each 16-bit lane
+  float yRaw = float(texelFetch(u_texY, yCoord, 0).r >> 6u);
+  uvec2 uvRaw = texelFetch(u_texUV, uvCoord, 0).rg >> uvec2(6u);
 
   float y = clamp((yRaw - 64.0) / 876.0, 0.0, 1.0);
   float cb = clamp((float(uvRaw.r) - 512.0) / 896.0, -0.5, 0.5);
@@ -187,9 +247,30 @@ void main() {
     y + 1.8814 * cb
   ), 0.0, 1.0);
 
-  vec3 linearHdr = pqToLinear(pqRgb) * (10000.0 / 203.0);
-  vec3 linearSdr = acesTonemap(linearHdr);
-  vec3 srgb = linearToSrgb(linearSdr);
+  vec3 linear2020 = pqToLinear(pqRgb);
+  float maxRgb = max(linear2020.r, max(linear2020.g, linear2020.b));
+  vec3 mapped2020 = vec3(0.0);
+  if (maxRgb > 1e-7) {
+    float peakPq = max(pqRgb.r, max(pqRgb.g, pqRgb.b));
+    float targetPq = bt2390EetfPq(peakPq);
+    float targetLinear = pqToLinear(vec3(targetPq)).r;
+    float scale = (targetLinear * (10000.0 / 203.0)) / maxRgb;
+    mapped2020 = linear2020 * scale;
+  }
+
+  vec3 linear709 = bt2020ToBt709(mapped2020);
+  float minC = min(linear709.r, min(linear709.g, linear709.b));
+  if (minC < 0.0) {
+    float luma709 = max(dot(linear709, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    float t = clamp(luma709 / max(luma709 - minC, 1e-6), 0.0, 1.0);
+    linear709 = mix(vec3(luma709), linear709, t);
+  }
+  float maxC = max(linear709.r, max(linear709.g, linear709.b));
+  if (maxC > 1.0) {
+    linear709 /= maxC;
+  }
+
+  vec3 srgb = linearToSrgb(clamp(linear709, 0.0, 1.0));
   outColor = vec4(srgb, 1.0);
 }
 `;

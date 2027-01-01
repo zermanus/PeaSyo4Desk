@@ -53,6 +53,11 @@ int main() {
     bool p010Ok = D3D11Renderer::testP010HdrRenderReadback(p010Detail);
     report("D3D11 P010 HDR10 GPU Render & Pixel Readback", p010Ok, p010Detail);
 
+    // 2d. End-to-end GPU P010 HDR->SDR (BT.2390 EETF + BT.2020->BT.709) render + readback
+    std::string p010SdrDetail;
+    bool p010SdrOk = D3D11Renderer::testP010SdrRenderReadback(p010SdrDetail);
+    report("D3D11 P010 HDR->SDR BT.2390+BT.709 Render & Readback", p010SdrOk, p010SdrDetail);
+
     // 3. Media Foundation video decoder probe + H.264 init
     auto vidCaps = MfVideoDecoder::probeCapabilities();
     report(

@@ -225,6 +225,7 @@ DualSenseGamepad::DualSenseGamepad() {
     initDefaultOutputState(outputState_);
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     writeWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    initialProbeEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
 DualSenseGamepad::~DualSenseGamepad() {
@@ -236,6 +237,10 @@ DualSenseGamepad::~DualSenseGamepad() {
     if (writeWakeEvent_) {
         CloseHandle(writeWakeEvent_);
         writeWakeEvent_ = nullptr;
+    }
+    if (initialProbeEvent_) {
+        CloseHandle(initialProbeEvent_);
+        initialProbeEvent_ = nullptr;
     }
 }
 
@@ -284,9 +289,13 @@ bool DualSenseGamepad::start(
     stopRequested_.store(false);
     if (stopEvent_) ResetEvent(stopEvent_);
     if (writeWakeEvent_) ResetEvent(writeWakeEvent_);
+    if (initialProbeEvent_) ResetEvent(initialProbeEvent_);
 
     running_.store(true);
     ioThread_ = std::thread(&DualSenseGamepad::ioThreadMain, this);
+    if (initialProbeEvent_) {
+        WaitForSingleObject(initialProbeEvent_, 250);
+    }
     return true;
 }
 
@@ -297,6 +306,9 @@ void DualSenseGamepad::stop() {
     stopRequested_.store(true);
     if (stopEvent_) {
         SetEvent(stopEvent_);
+    }
+    if (initialProbeEvent_) {
+        SetEvent(initialProbeEvent_);
     }
     if (ioThread_.joinable()) {
         ioThread_.join();
@@ -603,6 +615,7 @@ bool DualSenseGamepad::parseInputReport(const uint8_t* buf, DWORD len, bool isBl
 bool DualSenseGamepad::sendOutputReport(
     HANDLE handle,
     bool isBluetooth,
+    uint16_t outputReportLen,
     OVERLAPPED& ovWrite,
     HANDLE writeEvent,
     const std::array<uint8_t, 47>& state,
@@ -613,7 +626,7 @@ bool DualSenseGamepad::sendOutputReport(
     }
 
     std::array<uint8_t, kBtOutputReportBytes> btBuf{};
-    std::array<uint8_t, kUsbOutputReportBytes> usbBuf{};
+    std::array<uint8_t, 64> usbBuf{};
     const uint8_t* ptr = nullptr;
     DWORD totalLen = 0;
 
@@ -634,7 +647,7 @@ bool DualSenseGamepad::sendOutputReport(
         usbBuf[0] = kOutputReportIdUsb;
         std::memcpy(usbBuf.data() + 1, state.data(), state.size());
         ptr = usbBuf.data();
-        totalLen = static_cast<DWORD>(usbBuf.size());
+        totalLen = static_cast<DWORD>(std::clamp<size_t>(outputReportLen, kUsbOutputReportBytes, usbBuf.size()));
     }
 
     ResetEvent(writeEvent);
@@ -668,7 +681,18 @@ void DualSenseGamepad::ioThreadMain() {
 
     HANDLE readEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool initialProbeSignaled = false;
+    auto signalInitialProbe = [&]() {
+        if (!initialProbeSignaled) {
+            initialProbeSignaled = true;
+            if (initialProbeEvent_) {
+                SetEvent(initialProbeEvent_);
+            }
+        }
+    };
+
     if (!readEvent || !writeEvent) {
+        signalInitialProbe();
         if (readEvent) CloseHandle(readEvent);
         if (writeEvent) CloseHandle(writeEvent);
         if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
@@ -678,6 +702,7 @@ void DualSenseGamepad::ioThreadMain() {
     while (!stopRequested_.load()) {
         OpenedDualSense dev = findDualSenseDevice(false);
         if (dev.handle == INVALID_HANDLE_VALUE) {
+            signalInitialProbe();
             if (WaitForSingleObject(stopEvent_, static_cast<DWORD>(kDisconnectedProbeIntervalMs)) == WAIT_OBJECT_0) {
                 break;
             }
@@ -698,12 +723,14 @@ void DualSenseGamepad::ioThreadMain() {
         connected_.store(true);
         isBluetooth_.store(dev.isBluetooth);
         inputRateHz_.store(0.0);
+        signalInitialProbe();
 
         bool hasLastState = false;
         GamepadState lastState;
         uint8_t btOutputSeq = 0;
         int64_t rateWindowStartQpc = queryQpcNow();
         uint64_t rateWindowCount = 0;
+        int64_t lastEmitQpc = 0;
 
         {
             std::lock_guard<std::mutex> lock(outputMutex_);
@@ -721,6 +748,88 @@ void DualSenseGamepad::ioThreadMain() {
         bool readPending = false;
         bool deviceAlive = true;
 
+        auto handleInputBytes = [&](DWORD bytesRead) {
+            if (bytesRead == 0) {
+                return;
+            }
+            reportCount_.fetch_add(1);
+            rateWindowCount += 1;
+            const int64_t nowQpc = queryQpcNow();
+            const double elapsedMs = qpcDeltaMs(rateWindowStartQpc, nowQpc);
+            if (elapsedMs >= 500.0) {
+                inputRateHz_.store(static_cast<double>(rateWindowCount) * 1000.0 / elapsedMs);
+                rateWindowStartQpc = nowQpc;
+                rateWindowCount = 0;
+            }
+            GamepadState next;
+            if (!parseInputReport(readBuf.data(), bytesRead, dev.isBluetooth, next)) {
+                return;
+            }
+            if (!hasLastState) {
+                lastState = next;
+                hasLastState = true;
+                lastEmitQpc = nowQpc;
+                if (callbacks_.onStateChange) {
+                    callbacks_.onStateChange(next);
+                }
+                return;
+            }
+            if (next == lastState) {
+                return;
+            }
+
+            const bool isDiscreteEdge =
+                (next.buttons != lastState.buttons) ||
+                ((next.l2State == 0) != (lastState.l2State == 0)) ||
+                ((next.r2State == 0) != (lastState.r2State == 0)) ||
+                ((next.leftX == 0) != (lastState.leftX == 0)) ||
+                ((next.leftY == 0) != (lastState.leftY == 0)) ||
+                ((next.rightX == 0) != (lastState.rightX == 0)) ||
+                ((next.rightY == 0) != (lastState.rightY == 0)) ||
+                (next.hasTouch != lastState.hasTouch) ||
+                (next.touches[0].id != lastState.touches[0].id) ||
+                (next.touches[1].id != lastState.touches[1].id);
+
+            const int32_t maxStickDelta = std::max({
+                std::abs(static_cast<int>(next.leftX) - static_cast<int>(lastState.leftX)),
+                std::abs(static_cast<int>(next.leftY) - static_cast<int>(lastState.leftY)),
+                std::abs(static_cast<int>(next.rightX) - static_cast<int>(lastState.rightX)),
+                std::abs(static_cast<int>(next.rightY) - static_cast<int>(lastState.rightY)),
+            });
+            const int32_t maxTrigDelta = std::max(
+                std::abs(static_cast<int>(next.l2State) - static_cast<int>(lastState.l2State)),
+                std::abs(static_cast<int>(next.r2State) - static_cast<int>(lastState.r2State))
+            );
+            int32_t maxTouchDelta = 0;
+            for (int i = 0; i < 2; ++i) {
+                if (next.touches[i].id >= 0 && lastState.touches[i].id == next.touches[i].id) {
+                    maxTouchDelta = std::max({
+                        maxTouchDelta,
+                        std::abs(static_cast<int>(next.touches[i].x) - static_cast<int>(lastState.touches[i].x)),
+                        std::abs(static_cast<int>(next.touches[i].y) - static_cast<int>(lastState.touches[i].y)),
+                    });
+                }
+            }
+
+            const double sinceLastEmitMs = (lastEmitQpc > 0) ? qpcDeltaMs(lastEmitQpc, nowQpc) : 1000.0;
+            bool shouldEmit = false;
+            if (isDiscreteEdge || maxStickDelta >= 2048 || maxTrigDelta >= 16) {
+                shouldEmit = true;
+            } else if (maxStickDelta < 300 && maxTrigDelta < 2 && maxTouchDelta < 4) {
+                shouldEmit = (sinceLastEmitMs >= 16.0);
+            } else {
+                shouldEmit = (sinceLastEmitMs >= 8.0);
+            }
+
+            if (shouldEmit) {
+                lastState = next;
+                lastEmitQpc = nowQpc;
+                if (callbacks_.onStateChange) {
+                    callbacks_.onStateChange(next);
+                }
+            }
+        };
+
         auto armRead = [&]() -> bool {
             ResetEvent(readEvent);
             std::memset(&ovRead, 0, sizeof(ovRead));
@@ -728,29 +837,9 @@ void DualSenseGamepad::ioThreadMain() {
             DWORD bytesRead = 0;
             BOOL ok = ReadFile(dev.handle, readBuf.data(), static_cast<DWORD>(readBuf.size()), &bytesRead, &ovRead);
             if (ok) {
-                // Completed synchronously; handle immediately by keeping event signaled
+                // Completed synchronously; handle immediately
                 readPending = false;
-                if (bytesRead > 0) {
-                    reportCount_.fetch_add(1);
-                    rateWindowCount += 1;
-                    int64_t nowQpc = queryQpcNow();
-                    double elapsedMs = qpcDeltaMs(rateWindowStartQpc, nowQpc);
-                    if (elapsedMs >= 500.0) {
-                        inputRateHz_.store(static_cast<double>(rateWindowCount) * 1000.0 / elapsedMs);
-                        rateWindowStartQpc = nowQpc;
-                        rateWindowCount = 0;
-                    }
-                    GamepadState next;
-                    if (parseInputReport(readBuf.data(), bytesRead, dev.isBluetooth, next)) {
-                        if (!hasLastState || next != lastState) {
-                            lastState = next;
-                            hasLastState = true;
-                            if (callbacks_.onStateChange) {
-                                callbacks_.onStateChange(next);
-                            }
-                        }
-                    }
-                }
+                handleInputBytes(bytesRead);
                 return true;
             }
             DWORD err = GetLastError();
@@ -790,7 +879,7 @@ void DualSenseGamepad::ioThreadMain() {
                 }
             }
             if (shouldSend) {
-                sendOutputReport(dev.handle, dev.isBluetooth, ovWrite, writeEvent, snapshot, btOutputSeq);
+                sendOutputReport(dev.handle, dev.isBluetooth, dev.outputReportLen, ovWrite, writeEvent, snapshot, btOutputSeq);
             }
         };
 
@@ -828,27 +917,7 @@ void DualSenseGamepad::ioThreadMain() {
                     deviceAlive = false;
                     break;
                 }
-                if (bytesRead > 0) {
-                    reportCount_.fetch_add(1);
-                    rateWindowCount += 1;
-                    int64_t nowQpc = queryQpcNow();
-                    double elapsedMs = qpcDeltaMs(rateWindowStartQpc, nowQpc);
-                    if (elapsedMs >= 500.0) {
-                        inputRateHz_.store(static_cast<double>(rateWindowCount) * 1000.0 / elapsedMs);
-                        rateWindowStartQpc = nowQpc;
-                        rateWindowCount = 0;
-                    }
-                    GamepadState next;
-                    if (parseInputReport(readBuf.data(), bytesRead, dev.isBluetooth, next)) {
-                        if (!hasLastState || next != lastState) {
-                            lastState = next;
-                            hasLastState = true;
-                            if (callbacks_.onStateChange) {
-                                callbacks_.onStateChange(next);
-                            }
-                        }
-                    }
-                }
+                handleInputBytes(bytesRead);
                 // Check output expiry/dirty without waiting for next idle cycle
                 flushPendingOutput();
             } else if (waitRes == WAIT_OBJECT_0 + 2 || waitRes == WAIT_TIMEOUT) {
@@ -871,7 +940,7 @@ void DualSenseGamepad::ioThreadMain() {
             setBit(resetState, 0, 1, true);
             setBit(resetState, 0, 2, true);
             setBit(resetState, 0, 3, true);
-            sendOutputReport(dev.handle, dev.isBluetooth, ovWrite, writeEvent, resetState, btOutputSeq);
+            sendOutputReport(dev.handle, dev.isBluetooth, dev.outputReportLen, ovWrite, writeEvent, resetState, btOutputSeq);
         }
 
         CancelIoEx(dev.handle, nullptr);
@@ -889,6 +958,7 @@ void DualSenseGamepad::ioThreadMain() {
         }
     }
 
+    signalInitialProbe();
     CloseHandle(readEvent);
     CloseHandle(writeEvent);
     if (mmcssHandle) {

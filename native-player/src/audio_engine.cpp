@@ -19,9 +19,9 @@ const CLSID kCLSID_CMSOpusDecoderMFT =
     { 0x63e17c10, 0x2d43, 0x4c42, { 0x8f, 0xe3, 0x8d, 0x8b, 0x63, 0xe4, 0x6a, 0x6a } };
 
 constexpr double kTargetStartBufferMs = 16.0;
-constexpr double kMaxBufferBeforeTrimMs = 45.0;
-constexpr double kTrimDownToMs = 20.0;
-constexpr size_t kRingCapacityMs = 200;
+constexpr double kMaxBufferBeforeTrimMs = 60.0;
+constexpr double kTrimDownToMs = 24.0;
+constexpr size_t kRingCapacityMs = 250;
 constexpr size_t kCrossfadeFrames = 64;
 
 std::string formatHr(const char* prefix, HRESULT hr) {

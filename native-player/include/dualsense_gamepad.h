@@ -70,6 +70,7 @@ private:
     bool sendOutputReport(
         HANDLE handle,
         bool isBluetooth,
+        uint16_t outputReportLen,
         OVERLAPPED& ovWrite,
         HANDLE writeEvent,
         const std::array<uint8_t, 47>& state,
@@ -84,6 +85,7 @@ private:
 
     HANDLE stopEvent_ = nullptr;
     HANDLE writeWakeEvent_ = nullptr;
+    HANDLE initialProbeEvent_ = nullptr;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};

@@ -138,31 +138,38 @@ int main() {
     bool xinputPresent = XInputGamepad::probeAnyConnected();
     report("XInput Probe (no error)", true, std::string("connected=") + (xinputPresent ? "YES" : "NO"));
 
-    // 7. DualSense native Win32 HID probe (+ live report rate check if connected)
+    // 7. DualSense native Win32 HID probe (+ immediate connect & live report rate check if connected)
     auto dsProbe = DualSenseGamepad::probeConnected();
     if (dsProbe.connected) {
         DualSenseGamepad ds;
         GamepadMappingConfig gm;
         DualSenseCallbacks dcbs;
         ds.start(gm, true, 1.0f, true, std::move(dcbs));
+        const bool immediateConnected = ds.isConnected();
         Sleep(650);
         const uint64_t reports = ds.getReportCount();
         const double rateHz = ds.getInputRateHz();
         const bool isBt = ds.isBluetooth();
         ds.stop();
-        char dsBuf[160] = {};
+        char dsBuf[192] = {};
         std::snprintf(
             dsBuf, sizeof(dsBuf),
-            "connected=YES pid=0x%04X transport=%s reports=%llu rateHz=%.1f",
+            "connected=YES immediate=%s pid=0x%04X transport=%s reports=%llu rateHz=%.1f",
+            immediateConnected ? "YES" : "NO",
             static_cast<unsigned>(dsProbe.productId),
             isBt ? "BT" : "USB",
             static_cast<unsigned long long>(reports),
             rateHz
         );
-        report("DualSense Native HID Probe", reports > 0, dsBuf);
+        report("DualSense Native HID Probe", immediateConnected && reports > 0, dsBuf);
     } else {
         report("DualSense Native HID Probe", true, "connected=NO");
     }
+
+    // 8. MF Video Decoder burst queue & overflow recovery test
+    std::string burstDetail;
+    bool burstOk = MfVideoDecoder::testBurstQueueResilience(burstDetail);
+    report("MF Video Decoder Burst Queue & Overflow Recovery", burstOk, burstDetail);
 
     CoUninitialize();
 

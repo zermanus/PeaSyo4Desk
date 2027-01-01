@@ -17,7 +17,8 @@ namespace peasyo::native {
 
 namespace {
 
-constexpr size_t kMaxPendingEncodedFrames = 10;
+constexpr size_t kMaxPendingEncodedFrames = 90;
+constexpr double kAwaitingKeyFrameTimeoutMs = 500.0;
 constexpr size_t kMaxHeaderScanBytes = 4096;
 
 // Standard Media Foundation decoder CLSID for H.264
@@ -119,9 +120,11 @@ MfVideoDecoder::NalInfo MfVideoDecoder::inspectNalHeaders(const uint8_t* data, s
             } else if (nalType >= 16 && nalType <= 21) {
                 info.isKeyFrame = true;
                 info.hasSlice = true;
+                info.firstSliceOffset = i;
                 break; // First VCL slice reached
             } else if (nalType <= 31) {
                 info.hasSlice = true;
+                info.firstSliceOffset = i;
                 break; // First VCL slice reached
             }
         } else {
@@ -131,9 +134,11 @@ MfVideoDecoder::NalInfo MfVideoDecoder::inspectNalHeaders(const uint8_t* data, s
             } else if (nalType == 5) {
                 info.isKeyFrame = true;
                 info.hasSlice = true;
+                info.firstSliceOffset = i;
                 break;
             } else if (nalType == 1 || nalType == 2) {
                 info.hasSlice = true;
+                info.firstSliceOffset = i;
                 break;
             }
         }
@@ -432,6 +437,8 @@ void MfVideoDecoder::shutdown() {
     sampleQueue_.clear();
     cachedConfig_.clear();
     awaitingKeyFrame_ = true;
+    awaitingKeyFrameDeadlineQpc_ = 0;
+    pendingFlush_ = false;
     reportedGpuSubmitFailure_ = false;
 }
 
@@ -455,29 +462,58 @@ void MfVideoDecoder::pushSample(const uint8_t* data, size_t size, uint32_t frame
 
     std::lock_guard<std::mutex> lock(queueMutex_);
     if (info.hasConfig) {
-        cachedConfig_.assign(data, data + size);
+        if (!info.hasSlice) {
+            cachedConfig_.assign(data, data + size);
+        } else if (info.firstSliceOffset > 0 && info.firstSliceOffset <= size) {
+            cachedConfig_.assign(data, data + info.firstSliceOffset);
+        }
     }
     if (!info.hasSlice) {
         return;
     }
 
-    if (awaitingKeyFrame_ && !info.isKeyFrame) {
-        return;
-    }
-    if (info.isKeyFrame) {
-        awaitingKeyFrame_ = false;
+    if (awaitingKeyFrame_) {
+        if (info.isKeyFrame) {
+            awaitingKeyFrame_ = false;
+            awaitingKeyFrameDeadlineQpc_ = 0;
+        } else if (awaitingKeyFrameDeadlineQpc_ > 0 && nowQpc >= awaitingKeyFrameDeadlineQpc_) {
+            awaitingKeyFrame_ = false;
+            awaitingKeyFrameDeadlineQpc_ = 0;
+        } else {
+            return;
+        }
     }
 
-    // If queue overflows (severe Wi-Fi stall recovery), snap to latest keyframe or drop to avoid permanent lag
+    // Extreme stall recovery (>1.5s queued): prefer snapping to newest IDR, otherwise bounded keyframe wait
     if (sampleQueue_.size() >= kMaxPendingEncodedFrames) {
         if (info.isKeyFrame) {
             droppedPackets_.fetch_add(sampleQueue_.size());
             sampleQueue_.clear();
+            pendingFlush_ = true;
         } else {
-            droppedPackets_.fetch_add(sampleQueue_.size());
-            sampleQueue_.clear();
-            awaitingKeyFrame_ = true;
-            return;
+            size_t newestKeyIdx = sampleQueue_.size();
+            for (size_t i = sampleQueue_.size(); i > 0; --i) {
+                if (sampleQueue_[i - 1].isKeyFrame) {
+                    newestKeyIdx = i - 1;
+                    break;
+                }
+            }
+            if (newestKeyIdx < sampleQueue_.size() && newestKeyIdx > 0) {
+                droppedPackets_.fetch_add(newestKeyIdx);
+                sampleQueue_.erase(
+                    sampleQueue_.begin(),
+                    sampleQueue_.begin() + static_cast<ptrdiff_t>(newestKeyIdx)
+                );
+                pendingFlush_ = true;
+            } else {
+                droppedPackets_.fetch_add(sampleQueue_.size());
+                sampleQueue_.clear();
+                pendingFlush_ = true;
+                awaitingKeyFrame_ = true;
+                awaitingKeyFrameDeadlineQpc_ =
+                    nowQpc + (queryQpcFreq() * static_cast<int64_t>(kAwaitingKeyFrameTimeoutMs)) / 1000LL;
+                return;
+            }
         }
     }
 
@@ -681,6 +717,7 @@ void MfVideoDecoder::decodeThreadMain() {
 void MfVideoDecoder::runSyncDecodeLoop() {
     while (!stopRequested_.load()) {
         PendingSample pending;
+        bool doFlush = false;
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
             queueCv_.wait_for(lock, std::chrono::milliseconds(16), [this]() {
@@ -688,8 +725,14 @@ void MfVideoDecoder::runSyncDecodeLoop() {
             });
             if (stopRequested_.load()) break;
             if (sampleQueue_.empty()) continue;
+            doFlush = pendingFlush_;
+            pendingFlush_ = false;
             pending = std::move(sampleQueue_.front());
             sampleQueue_.pop_front();
+        }
+
+        if (doFlush && mft_) {
+            mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
 
         int64_t decodeStartQpc = queryQpcNow();
@@ -742,15 +785,22 @@ void MfVideoDecoder::runAsyncDecodeLoop() {
         if (needInput) {
             PendingSample pending;
             bool hasSample = false;
+            bool doFlush = false;
             {
                 std::lock_guard<std::mutex> lock(queueMutex_);
                 if (!sampleQueue_.empty()) {
+                    doFlush = pendingFlush_;
+                    pendingFlush_ = false;
                     pending = std::move(sampleQueue_.front());
                     sampleQueue_.pop_front();
                     hasSample = true;
                 }
             }
             if (hasSample) {
+                if (doFlush && mft_) {
+                    mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    inFlightTimestamps.clear();
+                }
                 needInput = false;
                 int64_t decodeStartQpc = queryQpcNow();
                 if (feedSampleToMft(pending, decodeStartQpc)) {
@@ -772,6 +822,67 @@ void MfVideoDecoder::runAsyncDecodeLoop() {
             });
         }
     }
+}
+
+bool MfVideoDecoder::testBurstQueueResilience(std::string& detailOut) {
+    MfVideoDecoder dec;
+    dec.config_.codec = VideoCodec::H265_HDR;
+    dec.running_.store(true);
+
+    // Minimal HEVC IDR (VPS nalType 32 + IDR_W_RADL nalType 19)
+    const uint8_t idrSample[] = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAA
+    };
+    // Minimal HEVC trail-R P-frame (nalType 1)
+    const uint8_t pSample[] = {
+        0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xBB
+    };
+
+    dec.pushSample(idrSample, sizeof(idrSample), 0);
+    for (int i = 0; i < 25; ++i) {
+        dec.pushSample(pSample, sizeof(pSample), 0);
+    }
+
+    const bool burstOk =
+        (dec.getDroppedPackets() == 0) &&
+        (dec.sampleQueue_.size() == 26) &&
+        (dec.cachedConfig_.size() == 6);
+
+    // Push 70 more P-frames so total hits 90 and triggers overflow
+    for (int i = 0; i < 70; ++i) {
+        dec.pushSample(pSample, sizeof(pSample), 0);
+    }
+
+    const bool overflowOk =
+        (dec.getDroppedPackets() == 90) &&
+        dec.awaitingKeyFrame_ &&
+        dec.pendingFlush_ &&
+        (dec.awaitingKeyFrameDeadlineQpc_ > 0);
+
+    // Verify bounded recovery after deadline instead of permanent 0-FPS deadlock
+    dec.awaitingKeyFrameDeadlineQpc_ = queryQpcNow() - 1;
+    dec.pushSample(pSample, sizeof(pSample), 0);
+
+    const bool recoveryOk =
+        (!dec.awaitingKeyFrame_) &&
+        (dec.sampleQueue_.size() == 1);
+
+    dec.running_.store(false);
+
+    char buf[224] = {};
+    std::snprintf(
+        buf, sizeof(buf),
+        "burst26=%s overflow90=%s recovery=%s dropped=%llu q=%zu cfg=%zu",
+        burstOk ? "OK" : "FAIL",
+        overflowOk ? "OK" : "FAIL",
+        recoveryOk ? "OK" : "FAIL",
+        static_cast<unsigned long long>(dec.getDroppedPackets()),
+        dec.sampleQueue_.size(),
+        dec.cachedConfig_.size()
+    );
+    detailOut = buf;
+    return burstOk && overflowOk && recoveryOk;
 }
 
 } // namespace peasyo::native

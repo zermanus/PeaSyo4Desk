@@ -37,6 +37,7 @@ public:
     MfVideoDecoder& operator=(const MfVideoDecoder&) = delete;
 
     static VideoCodecProbeResult probeCapabilities();
+    static bool testBurstQueueResilience(std::string& detailOut);
 
     bool init(
         const VideoStreamConfig& config,
@@ -70,6 +71,7 @@ private:
         bool hasConfig = false;
         bool hasSlice = false;
         bool isKeyFrame = false;
+        size_t firstSliceOffset = 0;
     };
 
     NalInfo inspectNalHeaders(const uint8_t* data, size_t size) const;
@@ -114,6 +116,8 @@ private:
     std::deque<PendingSample> sampleQueue_;
     std::vector<uint8_t> cachedConfig_;
     bool awaitingKeyFrame_ = true;
+    int64_t awaitingKeyFrameDeadlineQpc_ = 0;
+    bool pendingFlush_ = false;
     bool reportedGpuSubmitFailure_ = false;
 
     std::thread decodeThread_;

@@ -1089,7 +1089,7 @@ const startSession = async (args: NativeStreamSessionArgs) => {
 
     // Only run fallback SDL gamepad driver when neither native XInput nor native DualSense HID is connected
     sessionGamepadButtonMapping = settings.native_gamepad_maping;
-    await wait(35);
+    await wait(15);
     const initialStats = binding.getStats(nativeHandle);
     syncFallbackGamepadDriver(!!initialStats?.xinputConnected || !!initialStats?.dualsenseConnected);
 
@@ -1246,11 +1246,11 @@ const startSession = async (args: NativeStreamSessionArgs) => {
     streamSession.start();
     streamSessionStarted = true;
 
-    // Eliminate default feedback sender throttling (critical for 1000 Hz XInput responsiveness)
+    // Cap upstream feedback sender at 250 Hz (4ms) to avoid saturating half-duplex Wi-Fi
     if (typeof streamSession.setFeedbackMinInterval === "function") {
       try {
-        streamSession.setFeedbackMinInterval(1);
-        log("feedback sender min interval set to 1ms");
+        streamSession.setFeedbackMinInterval(4);
+        log("feedback sender min interval set to 4ms");
       } catch (error: any) {
         log("setFeedbackMinInterval failed", error?.message || String(error));
       }

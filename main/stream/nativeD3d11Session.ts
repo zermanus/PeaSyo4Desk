@@ -87,7 +87,7 @@ let rumbleEnabled = true;
 let rumbleIntensityGain = 1.0;
 let netStatsTimer: ReturnType<typeof setInterval> | null = null;
 let fallbackGamepadDriver: ReturnType<typeof createNodeGamepadDriver> | null = null;
-let nativeXInputActive = false;
+let nativeGamepadActive = false;
 let sessionGamepadButtonMapping: unknown = undefined;
 let netStatsTickCount = 0;
 const pendingTakionSeqSentAtMs = new Map<string, number>();
@@ -488,6 +488,8 @@ const logNativeStatsSnapshot = (
     vrr: !!nativeStats.tearingActive,
     hdr: !!nativeStats.hdrOutputActive,
     xinput: !!nativeStats.xinputConnected,
+    dualsense: !!nativeStats.dualsenseConnected,
+    inHz: roundMetric(nativeStats.inputRateHz, 0),
   });
 };
 
@@ -504,7 +506,7 @@ const triggerDirectRumble = (low: number, high: number, durationMs: number) => {
   if (binding && nativeHandle) {
     binding.setRumble(nativeHandle, low, high, clampedDuration);
   }
-  if (fallbackGamepadDriver && !nativeXInputActive) {
+  if (fallbackGamepadDriver && !nativeGamepadActive) {
     fallbackGamepadDriver.rumble({ low, high, durationMs: clampedDuration });
   }
 };
@@ -585,16 +587,7 @@ const pushNativeControllerState = (state: NativeControllerStateEvent) => {
 
 const pushFallbackNodeControllerState = (state: NodeControllerStateSnapshot) => {
   if (!streamSession || !streamSessionStarted) return;
-  if (nativeXInputActive) return;
-  // Ignore fallback SDL controller when native XInput controller is active
-  const binding = getNativePlayerBinding();
-  if (binding && nativeHandle) {
-    const stats = binding.getStats(nativeHandle);
-    if (stats?.xinputConnected) {
-      nativeXInputActive = true;
-      return;
-    }
-  }
+  if (nativeGamepadActive) return;
   try {
     streamSession.setControllerState({
       ...state,
@@ -662,16 +655,16 @@ const startFallbackGamepadDriverIfNeeded = () => {
   fallbackGamepadDriver.start();
 };
 
-const syncFallbackGamepadDriver = (xinputConnected: boolean) => {
-  nativeXInputActive = xinputConnected;
-  if (xinputConnected) {
+const syncFallbackGamepadDriver = (nativeConnected: boolean) => {
+  nativeGamepadActive = nativeConnected;
+  if (nativeConnected) {
     if (fallbackGamepadDriver) {
       stopFallbackGamepadDriver();
-      log("native XInput active; stopped fallback node-sdl gamepad driver");
+      log("native gamepad (XInput/DualSense HID) active; stopped fallback node-sdl gamepad driver");
     }
   } else if (!fallbackGamepadDriver && !isShuttingDown) {
     startFallbackGamepadDriverIfNeeded();
-    log("native XInput not detected; started fallback node-sdl gamepad driver");
+    log("no native gamepad detected; started fallback node-sdl gamepad driver");
   }
 };
 
@@ -691,7 +684,7 @@ const startNetStatsTimer = () => {
     if (!binding) return;
     try {
       const nativeStats = binding.getStats(nativeHandle);
-      syncFallbackGamepadDriver(!!nativeStats?.xinputConnected);
+      syncFallbackGamepadDriver(!!nativeStats?.xinputConnected || !!nativeStats?.dualsenseConnected);
 
       const stats = streamSession.getPerformanceStats?.() || {};
       const ps5QualityRttMs = Number(stats.rtt) || 0;
@@ -805,7 +798,7 @@ const cleanupSession = (options?: { restoreMainWindow?: boolean; error?: string 
     streamSession = null;
   }
 
-  nativeXInputActive = false;
+  nativeGamepadActive = false;
   sessionGamepadButtonMapping = undefined;
   lastKnownControllerState = null;
   currentStreamHost = "";
@@ -1051,6 +1044,7 @@ const startSession = async (args: NativeStreamSessionArgs) => {
         audioSampleRate: 48000,
         audioFrameSamples: 480,
         enableXInput: true,
+        enableDualSense: args.enableDualsense !== false,
         enableRumble: rumbleEnabled,
         rumbleIntensity: rumbleIntensityGain,
         isPs5: ps5,
@@ -1093,10 +1087,11 @@ const startSession = async (args: NativeStreamSessionArgs) => {
       mainAppWindow.hide();
     }
 
-    // Only run fallback SDL gamepad driver when native XInput does not detect a controller
+    // Only run fallback SDL gamepad driver when neither native XInput nor native DualSense HID is connected
     sessionGamepadButtonMapping = settings.native_gamepad_maping;
-    await wait(15);
-    syncFallbackGamepadDriver(!!binding.getStats(nativeHandle)?.xinputConnected);
+    await wait(35);
+    const initialStats = binding.getStats(nativeHandle);
+    syncFallbackGamepadDriver(!!initialStats?.xinputConnected || !!initialStats?.dualsenseConnected);
 
     const sessionOptions: any = {
       host,
@@ -1143,6 +1138,56 @@ const startSession = async (args: NativeStreamSessionArgs) => {
           const mag = Math.max(high, low);
           if (mag > 0) {
             triggerDirectRumble(low, high, 25 + Math.round(55 * mag));
+          }
+          return;
+        }
+        if (name === "trigger_effects") {
+          if (binding && nativeHandle && typeof binding.setTriggerEffects === "function") {
+            try {
+              const normBytes = (val: unknown): number[] | undefined => {
+                if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+                  return Array.from(val.subarray(0, 10));
+                }
+                if (Array.isArray(val)) {
+                  return val.slice(0, 10).map((n) => Math.max(0, Math.min(255, Math.trunc(Number(n) || 0))));
+                }
+                return undefined;
+              };
+              const left = normBytes(event?.left);
+              const right = normBytes(event?.right);
+              binding.setTriggerEffects(nativeHandle, {
+                ...(event?.typeLeft !== undefined ? { typeLeft: Math.max(0, Math.min(255, Math.trunc(Number(event.typeLeft) || 0))) } : {}),
+                ...(left ? { left } : {}),
+                ...(event?.typeRight !== undefined ? { typeRight: Math.max(0, Math.min(255, Math.trunc(Number(event.typeRight) || 0))) } : {}),
+                ...(right ? { right } : {}),
+              });
+            } catch {
+              // ignore transient trigger effect error
+            }
+          }
+          return;
+        }
+        if (name === "led_color") {
+          if (binding && nativeHandle && typeof binding.setLedColor === "function") {
+            try {
+              const c = event?.color;
+              const arr =
+                Buffer.isBuffer(c) || c instanceof Uint8Array
+                  ? Array.from(c)
+                  : Array.isArray(c)
+                    ? c
+                    : null;
+              if (arr && arr.length >= 3) {
+                binding.setLedColor(
+                  nativeHandle,
+                  Math.max(0, Math.min(255, Math.trunc(Number(arr[0]) || 0))),
+                  Math.max(0, Math.min(255, Math.trunc(Number(arr[1]) || 0))),
+                  Math.max(0, Math.min(255, Math.trunc(Number(arr[2]) || 0)))
+                );
+              }
+            } catch {
+              // ignore transient led error
+            }
           }
           return;
         }

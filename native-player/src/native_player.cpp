@@ -117,6 +117,7 @@ bool NativePlayer::start(const PlayerConfig& config, NativePlayerCallbacks callb
             {
                 std::lock_guard<std::mutex> lock(inputMutex_);
                 xinputState_ = st;
+                lastActiveGamepad_ = ActiveGamepadSource::XInput;
             }
             emitMergedControllerState();
         };
@@ -131,6 +132,25 @@ bool NativePlayer::start(const PlayerConfig& config, NativePlayerCallbacks callb
         xinput_.start(config_.gamepad, config_.enableRumble, config_.rumbleIntensity, std::move(xcbs));
     }
 
+    if (config_.enableDualSense) {
+        DualSenseCallbacks dcbs;
+        dcbs.onStateChange = [this](const GamepadState& st) {
+            {
+                std::lock_guard<std::mutex> lock(inputMutex_);
+                dualsenseState_ = st;
+                lastActiveGamepad_ = ActiveGamepadSource::DualSense;
+            }
+            emitMergedControllerState();
+        };
+        dualsense_.start(
+            config_.gamepad,
+            config_.enableRumble,
+            config_.rumbleIntensity,
+            config_.isPs5,
+            std::move(dcbs)
+        );
+    }
+
     started_.store(true);
     return true;
 }
@@ -139,6 +159,7 @@ void NativePlayer::stop() {
     if (!started_.exchange(false)) {
         return;
     }
+    dualsense_.stop();
     xinput_.stop();
     audioEngine_.shutdown();
     videoDecoder_.shutdown();
@@ -165,6 +186,24 @@ bool NativePlayer::pushAudioOpus(const uint8_t* data, size_t size) {
 
 void NativePlayer::setRumble(float low, float high, uint32_t durationMs) {
     xinput_.setRumble(low, high, durationMs);
+    dualsense_.setRumble(low, high, durationMs);
+}
+
+void NativePlayer::setDualSenseTriggerEffects(
+    bool hasLeft,
+    uint8_t typeLeft,
+    const uint8_t* leftParams,
+    size_t leftLen,
+    bool hasRight,
+    uint8_t typeRight,
+    const uint8_t* rightParams,
+    size_t rightLen
+) {
+    dualsense_.setTriggerEffects(hasLeft, typeLeft, leftParams, leftLen, hasRight, typeRight, rightParams, rightLen);
+}
+
+void NativePlayer::setDualSenseLed(uint8_t r, uint8_t g, uint8_t b) {
+    dualsense_.setLedColor(r, g, b);
 }
 
 void NativePlayer::updateNetStats(const NetStats& stats) {
@@ -219,13 +258,40 @@ void NativePlayer::setTouchpadConfig(const TouchpadOverlayConfig& config, uint32
 void NativePlayer::emitMergedControllerState() {
     if (!callbacks_.onControllerState) return;
     GamepadState merged;
+    const bool dsConnected = dualsense_.isConnected();
+    const bool xiConnected = xinput_.isConnected();
     {
         std::lock_guard<std::mutex> lock(inputMutex_);
-        merged = xinputState_;
-        merged.touchIdNext = touchState_.touchIdNext;
-        merged.touches[0] = touchState_.touches[0];
-        merged.touches[1] = touchState_.touches[1];
-        merged.hasTouch = (touchState_.touches[0].id >= 0 || touchState_.touches[1].id >= 0);
+        const bool useDualSenseAxes =
+            dsConnected && (!xiConnected || lastActiveGamepad_ == ActiveGamepadSource::DualSense);
+        const GamepadState& axisSrc = useDualSenseAxes ? dualsenseState_ : xinputState_;
+
+        merged.leftX = axisSrc.leftX;
+        merged.leftY = axisSrc.leftY;
+        merged.rightX = axisSrc.rightX;
+        merged.rightY = axisSrc.rightY;
+        merged.buttons = xinputState_.buttons | dualsenseState_.buttons;
+        merged.l2State = std::max(xinputState_.l2State, dualsenseState_.l2State);
+        merged.r2State = std::max(xinputState_.r2State, dualsenseState_.r2State);
+
+        const bool screenTouchActive = (touchState_.touches[0].id >= 0 || touchState_.touches[1].id >= 0);
+        if (screenTouchActive) {
+            merged.touchIdNext = touchState_.touchIdNext;
+            merged.touches[0] = touchState_.touches[0];
+            merged.touches[1] = touchState_.touches[1];
+            merged.hasTouch = true;
+        } else if (dsConnected) {
+            merged.touchIdNext = dualsenseState_.touchIdNext;
+            merged.touches[0] = dualsenseState_.touches[0];
+            merged.touches[1] = dualsenseState_.touches[1];
+            merged.hasTouch = dualsenseState_.hasTouch;
+        } else {
+            merged.touchIdNext = touchState_.touchIdNext;
+            merged.touches[0] = touchState_.touches[0];
+            merged.touches[1] = touchState_.touches[1];
+            merged.hasTouch = false;
+        }
+
         if (touchState_.buttonPressed) {
             merged.buttons |= ControllerButtons::TOUCHPAD;
         }
@@ -267,6 +333,8 @@ NativeStatsSnapshot NativePlayer::getStats() const {
     st.height = config_.video.height;
     st.refreshRateHz = renderer_.getRefreshRateHz();
     st.xinputConnected = xinput_.isConnected();
+    st.dualsenseConnected = dualsense_.isConnected();
+    st.inputRateHz = st.dualsenseConnected ? dualsense_.getInputRateHz() : (st.xinputConnected ? 1000.0 : 0.0);
     st.hudVisible = renderer_.isHudVisible();
     st.muted = audioEngine_.isMuted();
     st.fullscreen = renderer_.isFullscreen();

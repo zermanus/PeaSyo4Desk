@@ -1,6 +1,8 @@
 #include "napi_dyn.h"
 #include "native_player.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -260,6 +262,7 @@ napi_value fnCreatePlayer(napi_env env, napi_callback_info info) {
         wrap->config.audio.frameSamples = static_cast<uint32_t>(std::max(120, getPropInt32(env, cfg, "audioFrameSamples", 480)));
 
         wrap->config.enableXInput = getPropBool(env, cfg, "enableXInput", true);
+        wrap->config.enableDualSense = getPropBool(env, cfg, "enableDualSense", true);
         wrap->config.enableRumble = getPropBool(env, cfg, "enableRumble", true);
         wrap->config.rumbleIntensity = static_cast<float>(getPropDouble(env, cfg, "rumbleIntensity", 1.0));
         wrap->config.isPs5 = getPropBool(env, cfg, "isPs5", true);
@@ -426,6 +429,94 @@ napi_value fnSetRumble(napi_env env, napi_callback_info info) {
         napi_get_value_double(env, argv[2], &high);
         napi_get_value_uint32(env, argv[3], &dur);
         wrap->player->setRumble(static_cast<float>(low), static_cast<float>(high), dur);
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+bool extractByteArrayProp(napi_env env, napi_value obj, const char* key, std::array<uint8_t, 10>& outBytes, size_t& outLen) {
+    outBytes.fill(0);
+    outLen = 0;
+    napi_value val = nullptr;
+    if (!getProp(env, obj, key, &val)) {
+        return false;
+    }
+
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    if (extractBufferBytes(env, val, &ptr, &len) && ptr) {
+        outLen = std::min(len, outBytes.size());
+        if (outLen > 0) {
+            std::memcpy(outBytes.data(), ptr, outLen);
+        }
+        return true;
+    }
+
+    bool isArr = false;
+    if (napi_is_array(env, val, &isArr) == napi_ok && isArr) {
+        uint32_t arrLen = 0;
+        if (napi_get_array_length(env, val, &arrLen) == napi_ok) {
+            outLen = std::min<size_t>(arrLen, outBytes.size());
+            for (uint32_t i = 0; i < outLen; ++i) {
+                napi_value elem = nullptr;
+                if (napi_get_element(env, val, i, &elem) == napi_ok && elem) {
+                    int32_t num = 0;
+                    if (napi_get_value_int32(env, elem, &num) == napi_ok) {
+                        outBytes[i] = static_cast<uint8_t>(std::clamp(num, 0, 255));
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+napi_value fnSetTriggerEffects(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto* wrap = (argc >= 2) ? unwrapWrapper(env, argv[0]) : nullptr;
+    if (wrap && !wrap->destroyed && wrap->player && argv[1]) {
+        std::array<uint8_t, 10> leftBytes{};
+        std::array<uint8_t, 10> rightBytes{};
+        size_t leftLen = 0;
+        size_t rightLen = 0;
+        napi_value tmp = nullptr;
+        const bool hasTypeLeft = getProp(env, argv[1], "typeLeft", &tmp);
+        const bool hasTypeRight = getProp(env, argv[1], "typeRight", &tmp);
+        const bool hasLeftParams = extractByteArrayProp(env, argv[1], "left", leftBytes, leftLen);
+        const bool hasRightParams = extractByteArrayProp(env, argv[1], "right", rightBytes, rightLen);
+        const bool hasLeft = hasTypeLeft || hasLeftParams;
+        const bool hasRight = hasTypeRight || hasRightParams;
+        const uint8_t typeLeft = static_cast<uint8_t>(std::clamp(getPropInt32(env, argv[1], "typeLeft", 0), 0, 255));
+        const uint8_t typeRight = static_cast<uint8_t>(std::clamp(getPropInt32(env, argv[1], "typeRight", 0), 0, 255));
+        wrap->player->setDualSenseTriggerEffects(
+            hasLeft, typeLeft, leftBytes.data(), leftLen,
+            hasRight, typeRight, rightBytes.data(), rightLen
+        );
+    }
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value fnSetLedColor(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto* wrap = (argc >= 4) ? unwrapWrapper(env, argv[0]) : nullptr;
+    if (wrap && !wrap->destroyed && wrap->player) {
+        int32_t r = 0, g = 0, b = 0;
+        napi_get_value_int32(env, argv[1], &r);
+        napi_get_value_int32(env, argv[2], &g);
+        napi_get_value_int32(env, argv[3], &b);
+        wrap->player->setDualSenseLed(
+            static_cast<uint8_t>(std::clamp(r, 0, 255)),
+            static_cast<uint8_t>(std::clamp(g, 0, 255)),
+            static_cast<uint8_t>(std::clamp(b, 0, 255))
+        );
     }
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
@@ -676,6 +767,8 @@ napi_value fnGetStats(napi_env env, napi_callback_info info) {
     setPropUint32(env, obj, "height", st.height);
     setPropUint32(env, obj, "refreshRateHz", st.refreshRateHz);
     setPropBool(env, obj, "xinputConnected", st.xinputConnected);
+    setPropBool(env, obj, "dualsenseConnected", st.dualsenseConnected);
+    setPropDouble(env, obj, "inputRateHz", st.inputRateHz);
     setPropBool(env, obj, "hudVisible", st.hudVisible);
     setPropBool(env, obj, "muted", st.muted);
     setPropBool(env, obj, "fullscreen", st.fullscreen);
@@ -705,6 +798,8 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(napi_env env
     exportFn(env, exports, "configureAudio", fnConfigureAudio);
     exportFn(env, exports, "pushAudioOpus", fnPushAudioOpus);
     exportFn(env, exports, "setRumble", fnSetRumble);
+    exportFn(env, exports, "setTriggerEffects", fnSetTriggerEffects);
+    exportFn(env, exports, "setLedColor", fnSetLedColor);
     exportFn(env, exports, "updateNetStats", fnUpdateNetStats);
     exportFn(env, exports, "setHudVisible", fnSetHudVisible);
     exportFn(env, exports, "setMuted", fnSetMuted);

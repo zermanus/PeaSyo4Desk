@@ -153,6 +153,7 @@ struct PlayerConfig {
     AudioStreamConfig audio;
     GamepadMappingConfig gamepad;
     bool enableXInput = true;
+    bool enableDualSense = true;
     bool enableRumble = true;
     float rumbleIntensity = 1.0f;
     bool isPs5 = true;
@@ -200,6 +201,8 @@ struct NativeStatsSnapshot {
     uint32_t height = 0;
     uint32_t refreshRateHz = 60;
     bool xinputConnected = false;
+    bool dualsenseConnected = false;
+    double inputRateHz = 0.0;
     bool hudVisible = false;
     bool muted = false;
     bool fullscreen = true;

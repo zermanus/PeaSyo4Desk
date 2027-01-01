@@ -26,6 +26,7 @@ set(CORE_SOURCES
     src/mf_video_decoder.cpp
     src/audio_engine.cpp
     src/xinput_gamepad.cpp
+    src/dualsense_gamepad.cpp
     src/native_player.cpp
 )
 
@@ -37,6 +38,8 @@ set(WINDOWS_LIBS
     mfuuid
     mf
     xinput
+    hid
+    setupapi
     ole32
     winmm
     avrt

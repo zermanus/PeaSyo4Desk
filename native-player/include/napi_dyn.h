@@ -129,6 +129,9 @@ struct NapiDynTable {
     napi_status (*get_buffer_info)(napi_env, napi_value, void**, size_t*);
     napi_status (*is_typedarray)(napi_env, napi_value, bool*);
     napi_status (*get_typedarray_info)(napi_env, napi_value, napi_typedarray_type*, size_t*, void**, napi_value*, size_t*);
+    napi_status (*is_array)(napi_env, napi_value, bool*);
+    napi_status (*get_array_length)(napi_env, napi_value, uint32_t*);
+    napi_status (*get_element)(napi_env, napi_value, uint32_t, napi_value*);
     napi_status (*throw_error)(napi_env, const char*, const char*);
     napi_status (*call_function)(napi_env, napi_value, napi_value, size_t, const napi_value*, napi_value*);
     napi_status (*create_threadsafe_function)(
@@ -181,6 +184,9 @@ inline napi_status napi_is_buffer(napi_env env, napi_value v, bool* r) { return 
 inline napi_status napi_get_buffer_info(napi_env env, napi_value v, void** data, size_t* len) { return g_napi.get_buffer_info(env, v, data, len); }
 inline napi_status napi_is_typedarray(napi_env env, napi_value v, bool* r) { return g_napi.is_typedarray(env, v, r); }
 inline napi_status napi_get_typedarray_info(napi_env env, napi_value v, napi_typedarray_type* t, size_t* len, void** data, napi_value* ab, size_t* off) { return g_napi.get_typedarray_info(env, v, t, len, data, ab, off); }
+inline napi_status napi_is_array(napi_env env, napi_value v, bool* r) { return g_napi.is_array(env, v, r); }
+inline napi_status napi_get_array_length(napi_env env, napi_value v, uint32_t* r) { return g_napi.get_array_length(env, v, r); }
+inline napi_status napi_get_element(napi_env env, napi_value v, uint32_t idx, napi_value* r) { return g_napi.get_element(env, v, idx, r); }
 inline napi_status napi_throw_error(napi_env env, const char* code, const char* msg) { return g_napi.throw_error(env, code, msg); }
 inline napi_status napi_call_function(napi_env env, napi_value recv, napi_value fn, size_t argc, const napi_value* argv, napi_value* r) { return g_napi.call_function(env, recv, fn, argc, argv, r); }
 inline napi_status napi_create_threadsafe_function(

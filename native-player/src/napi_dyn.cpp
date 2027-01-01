@@ -60,6 +60,9 @@ extern "C" bool napi_dyn_init() {
     loaded &= load_sym(primary, fallback, "napi_get_buffer_info", g_napi.get_buffer_info);
     loaded &= load_sym(primary, fallback, "napi_is_typedarray", g_napi.is_typedarray);
     loaded &= load_sym(primary, fallback, "napi_get_typedarray_info", g_napi.get_typedarray_info);
+    loaded &= load_sym(primary, fallback, "napi_is_array", g_napi.is_array);
+    loaded &= load_sym(primary, fallback, "napi_get_array_length", g_napi.get_array_length);
+    loaded &= load_sym(primary, fallback, "napi_get_element", g_napi.get_element);
     loaded &= load_sym(primary, fallback, "napi_throw_error", g_napi.throw_error);
     loaded &= load_sym(primary, fallback, "napi_call_function", g_napi.call_function);
     loaded &= load_sym(primary, fallback, "napi_create_threadsafe_function", g_napi.create_threadsafe_function);

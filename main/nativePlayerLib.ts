@@ -53,6 +53,7 @@ export type NativePlayerConfig = {
   audioSampleRate: number;
   audioFrameSamples: number;
   enableXInput: boolean;
+  enableDualSense?: boolean;
   enableRumble: boolean;
   rumbleIntensity: number;
   isPs5: boolean;
@@ -120,6 +121,8 @@ export type NativePlayerStats = {
   height: number;
   refreshRateHz: number;
   xinputConnected: boolean;
+  dualsenseConnected: boolean;
+  inputRateHz: number;
   hudVisible: boolean;
   muted: boolean;
   fullscreen: boolean;
@@ -141,6 +144,16 @@ export type NativePlayerBinding = {
   configureAudio(handle: unknown, config: { channels: number; rate: number; frameSize: number }): boolean;
   pushAudioOpus(handle: unknown, buffer: Buffer): void;
   setRumble(handle: unknown, low: number, high: number, durationMs: number): void;
+  setTriggerEffects(
+    handle: unknown,
+    effects: {
+      typeLeft?: number;
+      left?: Buffer | Uint8Array | number[];
+      typeRight?: number;
+      right?: Buffer | Uint8Array | number[];
+    }
+  ): void;
+  setLedColor(handle: unknown, r: number, g: number, b: number): void;
   updateNetStats(
     handle: unknown,
     stats: { rttMs: number; packetLossRatio: number; measuredBitrateMbps: number }

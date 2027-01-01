@@ -1,5 +1,6 @@
 #include "audio_engine.h"
 #include "d3d11_renderer.h"
+#include "dualsense_gamepad.h"
 #include "mf_video_decoder.h"
 #include "native_player.h"
 #include "xinput_gamepad.h"
@@ -136,6 +137,32 @@ int main() {
     // 6. XInput probe
     bool xinputPresent = XInputGamepad::probeAnyConnected();
     report("XInput Probe (no error)", true, std::string("connected=") + (xinputPresent ? "YES" : "NO"));
+
+    // 7. DualSense native Win32 HID probe (+ live report rate check if connected)
+    auto dsProbe = DualSenseGamepad::probeConnected();
+    if (dsProbe.connected) {
+        DualSenseGamepad ds;
+        GamepadMappingConfig gm;
+        DualSenseCallbacks dcbs;
+        ds.start(gm, true, 1.0f, true, std::move(dcbs));
+        Sleep(650);
+        const uint64_t reports = ds.getReportCount();
+        const double rateHz = ds.getInputRateHz();
+        const bool isBt = ds.isBluetooth();
+        ds.stop();
+        char dsBuf[160] = {};
+        std::snprintf(
+            dsBuf, sizeof(dsBuf),
+            "connected=YES pid=0x%04X transport=%s reports=%llu rateHz=%.1f",
+            static_cast<unsigned>(dsProbe.productId),
+            isBt ? "BT" : "USB",
+            static_cast<unsigned long long>(reports),
+            rateHz
+        );
+        report("DualSense Native HID Probe", reports > 0, dsBuf);
+    } else {
+        report("DualSense Native HID Probe", true, "connected=NO");
+    }
 
     CoUninitialize();
 

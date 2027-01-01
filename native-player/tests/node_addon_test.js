@@ -11,6 +11,8 @@ assert.equal(typeof native.start, "function", "start must be a function");
 assert.equal(typeof native.stop, "function", "stop must be a function");
 assert.equal(typeof native.destroy, "function", "destroy must be a function");
 assert.equal(typeof native.getStats, "function", "getStats must be a function");
+assert.equal(typeof native.setTriggerEffects, "function", "setTriggerEffects must be a function");
+assert.equal(typeof native.setLedColor, "function", "setLedColor must be a function");
 assert.equal(typeof native.getWindowBounds, "function", "getWindowBounds must be a function");
 assert.equal(typeof native.attachOverlayHwnd, "function", "attachOverlayHwnd must be a function");
 assert.equal(typeof native.setOverlayOpen, "function", "setOverlayOpen must be a function");
@@ -75,9 +77,11 @@ setTimeout(() => {
   assert.equal(stats.hudVisible, true);
   assert.equal(stats.muted, true);
   assert.equal(stats.rttMs, 2.5);
+  assert.equal(typeof stats.dualsenseConnected, "boolean");
+  assert.equal(typeof stats.inputRateHz, "number");
 
   native.stop(handle);
   native.destroy(handle);
   console.log("[node_addon_test] Lifecycle PASS, events:", events);
   process.exit(0);
-}, 200);
+}, 600);

@@ -2,6 +2,7 @@
 
 #include "audio_engine.h"
 #include "d3d11_renderer.h"
+#include "dualsense_gamepad.h"
 #include "mf_video_decoder.h"
 #include "player_types.h"
 #include "xinput_gamepad.h"
@@ -41,6 +42,17 @@ public:
     bool configureAudio(const AudioStreamConfig& config, std::string& errorOut);
     bool pushAudioOpus(const uint8_t* data, size_t size);
     void setRumble(float low, float high, uint32_t durationMs);
+    void setDualSenseTriggerEffects(
+        bool hasLeft,
+        uint8_t typeLeft,
+        const uint8_t* leftParams,
+        size_t leftLen,
+        bool hasRight,
+        uint8_t typeRight,
+        const uint8_t* rightParams,
+        size_t rightLen
+    );
+    void setDualSenseLed(uint8_t r, uint8_t g, uint8_t b);
     void updateNetStats(const NetStats& stats);
 
     void setHudVisible(bool visible);
@@ -59,6 +71,12 @@ public:
     NativeStatsSnapshot getStats() const;
 
 private:
+    enum class ActiveGamepadSource {
+        None,
+        XInput,
+        DualSense,
+    };
+
     void emitMergedControllerState();
     void emitEvent(const NativePlayerEvent& ev);
 
@@ -69,6 +87,7 @@ private:
     MfVideoDecoder videoDecoder_;
     AudioEngine audioEngine_;
     XInputGamepad xinput_;
+    DualSenseGamepad dualsense_;
 
     std::atomic<bool> started_{false};
     mutable std::mutex netStatsMutex_;
@@ -76,6 +95,8 @@ private:
 
     std::mutex inputMutex_;
     GamepadState xinputState_;
+    GamepadState dualsenseState_;
+    ActiveGamepadSource lastActiveGamepad_ = ActiveGamepadSource::None;
     TouchInputSnapshot touchState_;
 };
 
